@@ -11,7 +11,9 @@ import {
 import { assertAuditLogWritable, auditTarget, newRequestId, writeAuditEvent } from '../billy/audit.js';
 import { readOnlyClient, type UpstreamClient } from '../billy/client.js';
 import { formatUnknownError, redactDeep, type SecretRedactor } from '../errors.js';
-import { withheldResult } from '../fallbacks.js';
+import { withheldBatchResult, withheldResult } from '../fallbacks.js';
+import { BATCH_CONCURRENCY, batchChangedNothing, batchItems, batchSummary, MAX_BATCH_ITEMS, type BatchOutcome } from '../batch.js';
+import { runRows } from '../billy/batch-rows.js';
 import { leaksSecret } from '../key-admission.js';
 import {
   approveBill,
@@ -161,6 +163,11 @@ export interface ToolDefinition<S extends z.ZodRawShape = z.ZodRawShape> {
    * only records it in the books). Published in the gateway catalog.
    */
   requiresConfirmation?: boolean;
+  /**
+   * A batch tool (src/batch.ts): its input has `items`, 1 to `maxItems` rows of the row tool's input, and its answer
+   * one outcome per row. Published as `batch` in the gateway catalog.
+   */
+  batch?: BatchSpec;
   /** Cross-field checks the schema shape cannot express. Returns a refusal or undefined. */
   check?: (input: Record<string, unknown>) => string | undefined;
   /**
@@ -269,7 +276,7 @@ const WRITE_NOTE = 'Off unless writes are enabled (BILLY_ENABLE_WRITES, or the g
 const MAX_BASE64_LENGTH = Math.ceil(MAX_FILE_BYTES / 3) * 4;
 const LIST_NOTE = `Reads every page (at most ${MAX_SCAN_RECORDS} records) and filters here; complete is false when there were more.`;
 
-export const BILLY_TOOLS: ToolDefinition[] = [
+const BASE_TOOLS: ToolDefinition[] = [
   defineTool({
     name: 'billy_check_connection',
     title: 'Check Billy connection',
@@ -875,6 +882,173 @@ export const BILLY_TOOLS: ToolDefinition[] = [
   }),
 ];
 
+// ---------------------------------------------------------------------------
+// Changes in batch (src/batch.ts): many rows of one everyday write tool in one call.
+
+/** A batch tool's row tool and limits. */
+export interface BatchSpec {
+  /** The write tool each row runs as, with its input. */
+  readonly rowTool: string;
+  readonly maxItems: number;
+  /** The row tool's own log fields: what a host may log per row before the call (see BillyLogField). */
+  readonly itemLogFields: readonly BillyLogField[];
+}
+
+const BATCH_NOTE = `Every row is checked before anything is sent; then the rows are sent one at a time, at most ${BATCH_CONCURRENCY} at once (Billy has no batch endpoint). The answer has one outcome per row: ok, failed (not carried out, with the reason) or unknown (may have been carried out: check it before repeating it). Repeat only failed rows.`;
+
+/**
+ * A batch tool for one row tool: `items` holds 1 to `maxItems` rows, each the row tool's input, and every row runs as
+ * that tool (its handler, its checks, its single write). Same risk level, annotations, upstream requests and
+ * confirmation as the row tool. `key` names the fields that identify the record a row changes: two rows may not change
+ * the same record in one call.
+ */
+function batchTool(definition: {
+  name: string;
+  rowTool: string;
+  title: string;
+  does: string;
+  summary: string;
+  key?: readonly string[];
+  maxItems?: number;
+}): ToolDefinition {
+  const row = BASE_TOOLS.find(tool => tool.name === definition.rowTool);
+  if (!row?.change || row.annotations.readOnlyHint) {
+    throw new Error(`Batch tool ${definition.name}: ${definition.rowTool} is not a write tool.`);
+  }
+  const maxItems = definition.maxItems ?? MAX_BATCH_ITEMS;
+  const rowCheck = rowCheckOf(row, definition.key);
+  const rowHandler = row.handler as (client: UpstreamClient, input: Record<string, unknown>) => Promise<unknown>;
+  return defineTool({
+    name: definition.name,
+    title: definition.title,
+    description: `${definition.does} Up to ${maxItems} rows per call (items), each with the input of ${row.name.replace(/^billy_/, '')}. ${BATCH_NOTE} ${WRITE_NOTE}`,
+    inputShape: { items: batchItems(row.inputSchema, maxItems) },
+    annotations: row.annotations,
+    ...(row.riskLevel ? { riskLevel: row.riskLevel } : {}),
+    returnsUpstreamContent: row.returnsUpstreamContent,
+    summary: definition.summary,
+    upstream: row.upstream,
+    change: { ...row.change, logFields: [{ name: 'items', type: 'count' }] },
+    ...(row.requiresConfirmation ? { requiresConfirmation: true } : {}),
+    batch: { rowTool: row.name, maxItems, itemLogFields: row.change.logFields.map(field => ({ ...field })) },
+    // The same check as runBatch makes, among the call's own checks: a host's change resolution refuses the call too.
+    check: input => batchRefusal((input.items as Array<Record<string, unknown>> | undefined) ?? [], rowCheck),
+    handler: async (client, input) => runRows(client, (input as { items: Array<Record<string, unknown>> }).items, rowHandler, rowCheck()),
+  });
+}
+
+/**
+ * The check of the rows of one batch call, made fresh for each call: the row tool's own check, and no two rows on the
+ * same record (by `key`).
+ */
+function rowCheckOf(row: ToolDefinition, key?: readonly string[]) {
+  return () => {
+    const seen = new Map<string, number>();
+    return (item: Record<string, unknown>, index: number): string | undefined => {
+      const own = row.check?.(item);
+      if (own) return own;
+      if (!key) return undefined;
+      const value = JSON.stringify(key.map(field => item[field] ?? null));
+      const earlier = seen.get(value);
+      if (earlier === undefined) {
+        seen.set(value, index);
+        return undefined;
+      }
+      return `the same ${key.join(' and ')} as items[${earlier}]`;
+    };
+  };
+}
+
+/** runBatch's refusal text for rows that do not pass the check, or undefined when every row passes. */
+function batchRefusal(
+  items: ReadonlyArray<Record<string, unknown>>,
+  rowCheck: () => (item: Record<string, unknown>, index: number) => string | undefined,
+): string | undefined {
+  const check = rowCheck();
+  const problems = items.flatMap((item, index) => {
+    const problem = check(item, index);
+    return problem ? [`items[${index}]: ${problem}`] : [];
+  });
+  if (problems.length === 0) return undefined;
+  const more = problems.length > 20 ? `; and ${problems.length - 20} more` : '';
+  return `Nothing was sent, because ${problems.length === 1 ? 'a row does' : 'rows do'} not pass the check: ${problems.slice(0, 20).join('; ')}${more}.`;
+}
+
+/** The everyday changes, many rows per call. */
+const BATCH_TOOLS: ToolDefinition[] = [
+  batchTool({
+    name: 'billy_register_payments',
+    rowTool: 'billy_register_payment',
+    title: 'Register payments (Billy)',
+    does: 'Register in the books that many approved invoices or bills were paid, as register_payment does for one: each row is read and refused on the same grounds. It moves no money.',
+    summary: 'Registered payments.',
+  }),
+  batchTool({
+    name: 'billy_approve_invoices',
+    rowTool: 'billy_approve_invoice',
+    title: 'Approve draft invoices (Billy)',
+    does: 'Approve (book) many draft invoices, as approve_invoice does for one: each is read first and refused unless it is a draft. They are not e-mailed or sent as e-invoices.',
+    summary: 'Approved invoices.',
+    key: ['invoiceId'],
+  }),
+  batchTool({
+    name: 'billy_send_invoices',
+    rowTool: 'billy_send_invoice',
+    title: 'E-mail approved invoices (Billy)',
+    does: "E-mail many approved invoices, each to one contact person of its customer, as send_invoice does for one: each row is read first and refused unless the invoice is approved and the contact person is the customer's and has an e-mail address. Not sent as e-invoices.",
+    summary: 'Sent the invoices by e-mail.',
+    key: ['invoiceId', 'contactPersonId'],
+  }),
+  batchTool({
+    name: 'billy_approve_bills',
+    rowTool: 'billy_approve_bill',
+    title: 'Approve draft bills (Billy)',
+    does: 'Approve (book) many draft bills, as approve_bill does for one: each is read first and refused unless it is a draft. It moves no money.',
+    summary: 'Approved bills.',
+    key: ['billId'],
+  }),
+  batchTool({
+    name: 'billy_create_daybook_transactions',
+    rowTool: 'billy_create_daybook_transaction',
+    title: 'Create draft daybook transactions (Billy)',
+    does: 'Put many transactions with lines in daybooks (kassekladde) as drafts, as create_daybook_transaction does for one, e.g. a month of vouchers. They are not approved (booked): a person approves them in Billy.',
+    summary: 'Created draft daybook transactions.',
+  }),
+  batchTool({
+    name: 'billy_update_products',
+    rowTool: 'billy_update_product',
+    title: 'Update products (Billy)',
+    does: "Change many products, as update_product does for one, e.g. new prices for a range of products. Only the fields given change; prices, when given, replace the product's prices.",
+    summary: 'Updated products.',
+    key: ['productId'],
+  }),
+  batchTool({
+    name: 'billy_create_contacts',
+    rowTool: 'billy_create_contact',
+    title: 'Create contacts (Billy)',
+    does: 'Create many customers or suppliers, as create_contact does for one. Contacts in Billy have no bank details.',
+    summary: 'Created contacts.',
+  }),
+  batchTool({
+    name: 'billy_update_contacts',
+    rowTool: 'billy_update_contact',
+    title: 'Update contacts (Billy)',
+    does: 'Change many customers or suppliers, as update_contact does for one. Only the fields given change; contact persons are not changed here.',
+    summary: 'Updated contacts.',
+    key: ['contactId'],
+  }),
+];
+
+/** Every tool: the reads and single writes, then the batch tools. */
+export const BILLY_TOOLS: ToolDefinition[] = [...BASE_TOOLS, ...BATCH_TOOLS];
+
+/** The answer of a batch tool, as its handler returns it (src/batch.ts). */
+export function asBatchOutcome(tool: ToolDefinition, data: unknown): BatchOutcome | undefined {
+  if (!tool.batch || typeof data !== 'object' || data === null) return undefined;
+  const outcome = data as Partial<BatchOutcome>;
+  return Array.isArray(outcome.items) && typeof outcome.total === 'number' ? (outcome as BatchOutcome) : undefined;
+}
+
 /**
  * Validate a write call's input exactly as executeTool does before it sends
  * anything: the strict schema, then the tool's own cross-field check. Used
@@ -976,8 +1150,10 @@ export function registerTools(server: McpServer, client: RedactingClient): void 
           // Central redaction with this instance's secrets: no error text reaches the client unredacted.
           result = { isError: true, content: [{ type: 'text' as const, text: formatUnknownError(error, client.redactor) }] };
         }
-        // The same last check as the gateway: a result that still holds a piece of the token is withheld whole.
-        return leaksSecret(result, client.redactor) ? withheldResult() : result;
+        // The same last check as the gateway: a result that still holds a piece of the token is withheld whole. A
+        // withheld batch never reads as if nothing happened: its rows may have been carried out.
+        if (!leaksSecret(result, client.redactor)) return result;
+        return tool.batch ? withheldBatchResult() : withheldResult();
       },
     );
   }
@@ -1031,7 +1207,9 @@ export async function executeTool(
   context?: CallContext,
 ): Promise<unknown> {
   const { requestId, caller } = normaliseCallContext(context);
-  const target = auditTarget(input);
+  // A batch is audited as one call with its number of rows; the outcome per row goes in the finish record as counts.
+  const rows = tool.batch && Array.isArray(input.items) ? input.items.length : undefined;
+  const target = rows === undefined ? auditTarget(input) : { ...auditTarget(input), items: rows };
   const { redactor } = client;
 
   const policy = checkToolPolicy(tool.name, tool.annotations.readOnlyHint);
@@ -1053,13 +1231,14 @@ export async function executeTool(
   try {
     const handlerClient = tool.annotations.readOnlyHint ? readOnlyClient(client, tool.name) : client;
     const result = await tool.handler(handlerClient, input as never);
+    const batch = asBatchOutcome(tool, result);
     await writeAuditEvent({
       requestId,
       tool: tool.name,
       caller,
       action: 'finish',
-      target,
-      status: 'ok',
+      target: batch ? { ...target, ok: batch.ok, failed: batch.failed, unknown: batch.unknown } : target,
+      status: batch && batchChangedNothing(batch) ? 'error' : 'ok',
       durationMs: Math.round(performance.now() - startedAt),
     }, { redactor });
     return result;
@@ -1119,10 +1298,13 @@ export function compactJson(data: unknown): string {
   return JSON.stringify(data ?? null);
 }
 
-function mcpToolResult(tool: ToolDefinition, data: unknown) {
+function mcpToolResult(tool: ToolDefinition, data: unknown): { content: Array<{ type: 'text'; text: string }>; isError?: true } {
   const content: Array<{ type: 'text'; text: string }> = [{ type: 'text', text: compactJson(data) }];
+  // A batch says first what happened to its rows (src/batch.ts). It is an error only when every row certainly failed.
+  const batch = asBatchOutcome(tool, data);
+  if (batch) content.unshift({ type: 'text', text: batchSummary(batch) });
   if (tool.returnsUpstreamContent) {
     content.push({ type: 'text', text: UNTRUSTED_RESULT_NOTE });
   }
-  return { content };
+  return batch && batchChangedNothing(batch) ? { isError: true, content } : { content };
 }

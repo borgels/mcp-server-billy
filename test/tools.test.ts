@@ -201,6 +201,14 @@ describe('gateway export', () => {
       'delete_draft_bill',
       'register_payment',
       'create_daybook_transaction',
+      'register_payments',
+      'approve_invoices',
+      'send_invoices',
+      'approve_bills',
+      'create_daybook_transactions',
+      'update_products',
+      'create_contacts',
+      'update_contacts',
     ]);
     const ajv = new Ajv({ strict: true });
     for (const tool of billyGatewayTools) {

@@ -289,7 +289,9 @@ describe('tool catalog', () => {
   it('declares exactly the upstream requests each tool makes', async () => {
     process.env.BILLY_ENABLE_WRITES = 'true';
     for (const entry of billyToolCatalog) {
-      const input = SAMPLE_INPUTS[entry.name];
+      // A batch tool runs its row tool's sample input as its one row; the paths are filled from that row.
+      const rowInput = SAMPLE_INPUTS[entry.batch ? entry.batch.rowTool : entry.name];
+      const input = entry.batch && rowInput ? { items: [rowInput] } : rowInput;
       expect(input, `sample input for ${entry.name}`).toBeDefined();
       const fetchImpl = vi.fn(catalogFetch);
       const gw = createBillyGateway({ accessToken: KEY_A, baseUrl: BASE, fetchImpl: fetchImpl as unknown as typeof fetch });
@@ -298,7 +300,7 @@ describe('tool catalog', () => {
 
       const declared = entry.upstream.map(op => ({
         method: op.method,
-        path: op.path.replace(/\{(\w+)\}/g, (_, name: string) => encodeURIComponent(String(input![name] ?? ''))),
+        path: op.path.replace(/\{(\w+)\}/g, (_, name: string) => encodeURIComponent(String(rowInput![name] ?? ''))),
       }));
       const made = (fetchImpl.mock.calls as unknown as Array<[string, RequestInit]>).map(([url, init]) => ({
         method: init.method,

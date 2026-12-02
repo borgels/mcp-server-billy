@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.6.0
+
+Changes in batch (#25), with `src/batch.ts` from the server template: one call
+changes many rows.
+
+- New write tools `register_payments`, `approve_invoices`, `send_invoices`,
+  `approve_bills`, `create_daybook_transactions`, `update_products`,
+  `create_contacts` and `update_contacts` take `items`, 1 to 200 rows, each
+  with the input of `register_payment`, `approve_invoice`, `send_invoice`,
+  `approve_bill`, `create_daybook_transaction`, `update_product`,
+  `create_contact` or `update_contact`, and run every row as that tool: the
+  same reads, refusals and single write. Same risk level and annotations as
+  the row tool, off until writes are enabled.
+- Every row is checked before anything is sent (the schema, the row tool's own
+  check, and no two rows on the same record); one bad row and nothing is sent,
+  and the error names the row (`items[3]`). Billy has no batch endpoint, so the
+  rows then go one at a time, at most 4 at once. After a 401, 403 or 429 (on a
+  row's read or its write) no more rows are sent.
+- The answer has one outcome per row: `ok`, `failed` (certainly not carried
+  out: refused or failed before its write, or the write refused with a 4xx
+  other than 408) or `unknown` (a timeout, a 3xx, 408 or 5xx on the write, or
+  an answer without the record after it: may have been carried out). Only a
+  batch in which every row failed is an error. A withheld batch result says
+  that its rows may have been carried out.
+- Catalog: `batch: { itemsField: 'items', maxItems, rowTool, itemLogFields }`
+  on a batch tool (`itemLogFields` are the row tool's own `logFields`), and
+  `resolveBillyBatchChange` (or `gateway.resolveBatchChange`) with each row's
+  values, so a host can log every row before the call. The audit has one
+  record per call with the number of rows and the counts per outcome.
+
 ## 0.5.0
 
 Credit an approved invoice and change a draft invoice (#20), after Billy's API

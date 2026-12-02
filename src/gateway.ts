@@ -10,9 +10,11 @@ import {
 } from './billy/policy.js';
 import { ConfigError } from './config-env.js';
 import { failureMetadata, formatUnknownError, redactDeep, SecretRedactor, vendorRequestId, type FailureMetadata } from './errors.js';
-import { fixedOutputs, withheldResult } from './fallbacks.js';
+import { fixedOutputs, withheldBatchResult, withheldResult } from './fallbacks.js';
+import { batchChangedNothing, batchSummary, MAX_BATCH_ITEMS } from './batch.js';
 import { admitsKey, keyRefusedText, leaksSecret, sealedError } from './key-admission.js';
 import {
+  asBatchOutcome,
   auditRejectedCall,
   BILLY_TOOLS,
   executeTool,
@@ -23,6 +25,7 @@ import {
   type BillyChangeAction,
   type BillyChangeRecord,
   type BillyChangeSpec,
+  type BillyLogField,
   type CallContext,
   type ToolDefinition,
   type UpstreamOperation,
@@ -66,6 +69,28 @@ export type {
   BillyLogFieldType,
 } from './tools/billy.js';
 
+export { MAX_BATCH_ITEMS } from './batch.js';
+export type { BatchItemOutcome as GatewayBatchItemOutcome, BatchOutcome as GatewayBatchOutcome, BatchStatus as GatewayBatchStatus } from './batch.js';
+
+/**
+ * A batch tool (src/batch.ts): many independent rows of one write tool (`rowTool`) in one call, in the input field
+ * `itemsField` (always `items`), 1 to `maxItems` of them (never more than MAX_BATCH_ITEMS, 200), each with the row
+ * tool's input. Every row is checked before anything is sent, and a successful answer's `structuredContent` is a
+ * GatewayBatchOutcome: counts, and one outcome per row (`ok`, `failed` with a reason, or `unknown`: may have been
+ * carried out), tied to its row by `index`.
+ *
+ * For the host's log: `itemLogFields` are the row tool's own logFields (ids, amounts, dates, currency codes, counts,
+ * flags and kinds in clear; numbers the company chose only as pseudonyms; never names or free text), and
+ * `resolveBillyBatchChange` returns their values for every row, so the host can write one line per row before it calls
+ * the tool. For the host's permission check a batch is one call to one tool, with the row tool's risk level.
+ */
+export interface GatewayBatch {
+  readonly itemsField: 'items';
+  readonly maxItems: number;
+  readonly rowTool: string;
+  readonly itemLogFields: readonly BillyLogField[];
+}
+
 export type GatewayRiskLevel = 'read' | 'write' | 'destructive';
 export type GatewayJsonValue = string | number | boolean | null | GatewayJsonValue[] | { [key: string]: GatewayJsonValue };
 export type GatewayJsonObject = { [key: string]: GatewayJsonValue };
@@ -77,6 +102,8 @@ export interface GatewayToolDefinition {
   riskLevel: GatewayRiskLevel;
   enabledByDefault: boolean;
   inputSchema: GatewayJsonObject;
+  /** Present on a batch tool only (see GatewayBatch). */
+  batch?: GatewayBatch;
 }
 
 /**
@@ -116,6 +143,8 @@ export interface GatewayToolCatalogEntry {
   readonly riskLevel: GatewayRiskLevel;
   readonly enabledByDefault: boolean;
   readonly inputSchema: { readonly [key: string]: GatewayReadonlyJsonValue };
+  /** Present on a batch tool only (see GatewayBatch). */
+  readonly batch?: GatewayBatch;
   readonly upstream: readonly GatewayUpstreamOperation[];
   /**
    * True when the tool can read more than its name says (anything in the
@@ -185,6 +214,25 @@ function toGatewayDefinition(tool: ToolDefinition): GatewayToolDefinition {
     riskLevel: tool.riskLevel ?? (tool.annotations.readOnlyHint ? 'read' : tool.annotations.destructiveHint ? 'destructive' : 'write'),
     enabledByDefault: tool.annotations.readOnlyHint,
     inputSchema: toGatewayJsonSchema(tool),
+    ...(tool.batch ? { batch: gatewayBatch(tool) } : {}),
+  };
+}
+
+function gatewayBatch(tool: ToolDefinition): GatewayBatch {
+  const batch = tool.batch as NonNullable<ToolDefinition['batch']>;
+  if (!Number.isInteger(batch.maxItems) || batch.maxItems < 1 || batch.maxItems > MAX_BATCH_ITEMS) {
+    throw new Error(`${tool.name}: a batch tool takes 1 to ${MAX_BATCH_ITEMS} rows per call.`);
+  }
+  // The limit the catalog names is the one the input schema enforces.
+  const items = (toGatewayJsonSchema(tool).properties as Record<string, { maxItems?: unknown }> | undefined)?.items;
+  if (items?.maxItems !== batch.maxItems) {
+    throw new Error(`${tool.name}: batch.maxItems must equal the limit of its items (batchItems).`);
+  }
+  return {
+    itemsField: 'items',
+    maxItems: batch.maxItems,
+    rowTool: stripPrefix(batch.rowTool),
+    itemLogFields: batch.itemLogFields.map(field => ({ ...field })),
   };
 }
 
@@ -278,6 +326,37 @@ export function resolveBillyChange(
       values: Object.freeze(values),
     }),
   };
+}
+
+/** The resolution of a batch call: one change per row, in the order of `items` (row i is `items[i]`). */
+export type BillyBatchChangeResolution =
+  | { readonly ok: true; readonly change: BillyChange; readonly rowTool: string; readonly rows: readonly BillyChange[] }
+  | { readonly ok: false; readonly reason: string };
+
+/**
+ * What a host logs per row of a batch tool before the call (GatewayBatch): the call's own change (with the number of
+ * rows), and each row resolved as its row tool's change (resolveBillyChange), so a row's values are those that tool
+ * would log. Refused when the tool is not a batch tool or the call would be refused (invalid input, a row that does not
+ * pass the check); a host then sends nothing.
+ */
+export function resolveBillyBatchChange(
+  toolName: string,
+  input: GatewayJsonObject = {},
+  options: { pseudonymKey?: string | Uint8Array; redactor?: SecretRedactor } = {},
+): BillyBatchChangeResolution {
+  const name = typeof toolName === 'string' ? toolName.trim() : '';
+  const tool = name ? findTool(`${TOOL_PREFIX}${stripPrefix(name)}`) : undefined;
+  if (!tool?.batch) return { ok: false, reason: 'Not a Billy batch tool.' };
+  const whole = resolveBillyChange(tool.name, input, options);
+  if (!whole.ok) return whole;
+  const items = Array.isArray(input.items) ? input.items : [];
+  const rows: BillyChange[] = [];
+  for (let index = 0; index < items.length; index += 1) {
+    const row = resolveBillyChange(tool.batch.rowTool, items[index] as GatewayJsonObject, options);
+    if (!row.ok) return { ok: false, reason: `items[${index}]: ${row.reason}` };
+    rows.push(row.change);
+  }
+  return { ok: true, change: whole.change, rowTool: stripPrefix(tool.batch.rowTool), rows: Object.freeze(rows) };
 }
 
 function requiredCredential(options: BillyGatewayOptions, name: 'accessToken'): string {
@@ -402,6 +481,10 @@ function buildGateway(options: BillyGatewayOptions, accessToken: string) {
     resolveChange(toolName: string, input: GatewayJsonObject = {}, resolveOptions: { pseudonymKey?: string | Uint8Array } = {}) {
       return resolveBillyChange(toolName, input, { ...resolveOptions, redactor });
     },
+    /** resolveBillyBatchChange bound to this instance, as resolveChange. */
+    resolveBatchChange(toolName: string, input: GatewayJsonObject = {}, resolveOptions: { pseudonymKey?: string | Uint8Array } = {}) {
+      return resolveBillyBatchChange(toolName, input, { ...resolveOptions, redactor });
+    },
     /** Tools enabled on this instance (the policy's or BILLY_DISABLED_TOOLS' disabled tools are left out). */
     tools: underPolicy(() => billyGatewayTools.filter(tool => !isToolDisabled(tool.name))),
     callTool(toolName: string, input: GatewayJsonObject = {}, context?: GatewayCallContext): Promise<GatewayToolResult> {
@@ -419,7 +502,9 @@ function buildGateway(options: BillyGatewayOptions, accessToken: string) {
                 JSON.parse(JSON.stringify(redactDeep(redactDeep(result, redactor), redactor))) as GatewayToolResult,
               ),
             );
-            return leaksSecret(final, redactor) ? withheldResult() : final;
+            // A withheld batch never reads as if nothing happened: its rows may have been carried out.
+            if (!leaksSecret(final, redactor)) return final;
+            return isBatchTool(toolName) ? withheldBatchResult() : withheldResult();
           },
         ),
       );
@@ -448,12 +533,22 @@ function buildGateway(options: BillyGatewayOptions, accessToken: string) {
       }
 
       const data = await executeTool(tool, client, parsed.data as Record<string, unknown>, context ?? undefined);
-      const text = tool.returnsUpstreamContent ? `${tool.summary} ${UNTRUSTED_CONTENT_NOTE}` : tool.summary;
+      const batch = asBatchOutcome(tool, data);
+      const summary = batch ? batchSummary(batch) : tool.summary;
+      const text = tool.returnsUpstreamContent ? `${summary} ${UNTRUSTED_CONTENT_NOTE}` : summary;
+      // A batch in which every row certainly failed is an error, with its outcome per row kept for the host's log.
+      if (batch && batchChangedNothing(batch)) return { ...jsonResult(text, data), isError: true };
       return jsonResult(text, data);
     } catch (error) {
       return errorResult(formatUnknownError(error, redactor), failureMetadata(error));
     }
   }
+}
+
+/** True for the name (with or without the prefix) of a batch tool. */
+function isBatchTool(toolName: unknown): boolean {
+  const name = typeof toolName === 'string' ? toolName.trim() : '';
+  return name !== '' && findTool(`${TOOL_PREFIX}${stripPrefix(name)}`)?.batch !== undefined;
 }
 
 /** One gateway instance, as returned by createBillyGateway. */
