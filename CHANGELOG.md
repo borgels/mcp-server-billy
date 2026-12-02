@@ -12,7 +12,8 @@ changes many rows.
   `approve_bill`, `create_daybook_transaction`, `update_product`,
   `create_contact` or `update_contact`, and run every row as that tool: the
   same reads, refusals and single write. Same risk level and annotations as
-  the row tool, off until writes are enabled.
+  the row tool, off until writes are enabled, and off whenever the row tool
+  is turned off (the host's `disabledTools` or `BILLY_DISABLED_TOOLS`).
 - Every row is checked before anything is sent (the schema, the row tool's own
   check, and no two rows on the same record); one bad row and nothing is sent,
   and the error names the row (`items[3]`). Billy has no batch endpoint, so the

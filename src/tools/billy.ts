@@ -1124,7 +1124,12 @@ export function validateStartupConfig(): void {
 
 /** Tools enabled on this instance (BILLY_DISABLED_TOOLS removes them entirely). */
 export function enabledTools(): ToolDefinition[] {
-  return BILLY_TOOLS.filter(tool => !isToolDisabled(tool.name));
+  return BILLY_TOOLS.filter(tool => !isToolOff(tool));
+}
+
+/** A tool turned off on this instance: by its own name, or, for a batch tool, by its row tool's name. */
+export function isToolOff(tool: { name: string; batch?: { rowTool: string } }): boolean {
+  return isToolDisabled(tool.name) || (tool.batch !== undefined && isToolDisabled(tool.batch.rowTool));
 }
 
 export function registerTools(server: McpServer, client: RedactingClient): void {
@@ -1212,7 +1217,9 @@ export async function executeTool(
   const target = rows === undefined ? auditTarget(input) : { ...auditTarget(input), items: rows };
   const { redactor } = client;
 
-  const policy = checkToolPolicy(tool.name, tool.annotations.readOnlyHint);
+  // A batch tool is off whenever its row tool is: it can do nothing the row tool may not.
+  const ownPolicy = checkToolPolicy(tool.name, tool.annotations.readOnlyHint);
+  const policy = ownPolicy.allowed && tool.batch ? checkToolPolicy(tool.batch.rowTool, tool.annotations.readOnlyHint) : ownPolicy;
   const inputPolicy = policy.allowed ? checkInputPolicy(tool.name, input) : policy;
   const refusal = inputPolicy.allowed ? tool.check?.(input) : undefined;
   if (!inputPolicy.allowed || refusal) {

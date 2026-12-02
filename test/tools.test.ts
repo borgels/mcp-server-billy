@@ -121,7 +121,9 @@ describe('MCP tool surface', () => {
     const { tools } = await mcpClient.listTools();
     expect(tools.map(t => t.name)).not.toContain('billy_create_contact');
     expect(tools.map(t => t.name)).not.toContain('billy_get_contact');
-    expect(tools).toHaveLength(BILLY_TOOLS.length - 2);
+    // create_contacts goes with its row tool, create_contact.
+    expect(tools.map(t => t.name)).not.toContain('billy_create_contacts');
+    expect(tools).toHaveLength(BILLY_TOOLS.length - 3);
 
     process.env.BILLY_DISABLED_TOOLS = 'no_such_tool';
     expect(() => createServer({ clientOptions: { accessToken: 'k' } })).toThrow('BILLY_DISABLED_TOOLS');

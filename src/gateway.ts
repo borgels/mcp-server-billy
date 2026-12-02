@@ -19,6 +19,7 @@ import {
   BILLY_TOOLS,
   executeTool,
   findTool,
+  isToolOff,
   logFieldValue,
   validateCall,
   validateStartupConfig,
@@ -486,7 +487,7 @@ function buildGateway(options: BillyGatewayOptions, accessToken: string) {
       return resolveBillyBatchChange(toolName, input, { ...resolveOptions, redactor });
     },
     /** Tools enabled on this instance (the policy's or BILLY_DISABLED_TOOLS' disabled tools are left out). */
-    tools: underPolicy(() => billyGatewayTools.filter(tool => !isToolDisabled(tool.name))),
+    tools: underPolicy(() => billyGatewayTools.filter(tool => !isToolOff(tool))),
     callTool(toolName: string, input: GatewayJsonObject = {}, context?: GatewayCallContext): Promise<GatewayToolResult> {
       // The whole result, text and data (keys included, numbers by their string form), with this instance's secrets
       // redacted: upstream data can echo the key, and so can an error. Redacted first, as data and depth-limited, and

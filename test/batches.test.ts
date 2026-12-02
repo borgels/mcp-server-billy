@@ -172,6 +172,32 @@ describe('checks before anything is sent', () => {
     expect(calls).toHaveLength(0);
   });
 
+  it('is off whenever its row tool is turned off, by the host or by BILLY_DISABLED_TOOLS', async () => {
+    const { fetchImpl, calls } = billy(invoices);
+    const gw = createBillyGateway({
+      accessToken: TOKEN,
+      baseUrl: BASE,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      policy: { enableWrites: true, disabledTools: ['approve_invoice'] },
+    });
+    expect(gw.tools.map(tool => tool.name)).not.toContain('approve_invoices');
+    expect(gw.tools.map(tool => tool.name)).toContain('approve_bills');
+    const result = await gw.callTool('approve_invoices', { items: [{ invoiceId: 'i1' }] });
+    expect(result.isError).toBe(true);
+    expect(texts(result).join(' ')).toContain('disabled');
+    expect(calls).toHaveLength(0);
+
+    process.env.BILLY_ENABLE_WRITES = 'true';
+    process.env.BILLY_DISABLED_TOOLS = 'billy_update_product';
+    const server = createServer({ client: makeClient(fetchImpl) });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const mcpClient = new Client({ name: 'test', version: '0.0.0' });
+    await Promise.all([server.connect(serverTransport), mcpClient.connect(clientTransport)]);
+    const { tools } = await mcpClient.listTools();
+    expect(tools.map(tool => tool.name)).not.toContain('billy_update_products');
+    expect(tools.map(tool => tool.name)).toContain('billy_update_contacts');
+  });
+
   it('is off, like its row tool, until writes are enabled', async () => {
     const { fetchImpl, calls } = billy(invoices);
     const gw = createBillyGateway({ accessToken: TOKEN, baseUrl: BASE, fetchImpl: fetchImpl as unknown as typeof fetch, policy: {} });
