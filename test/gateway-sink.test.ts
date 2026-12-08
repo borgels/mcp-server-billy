@@ -1,4 +1,4 @@
-// The sink check (README, "Threat model"): nothing that leaves a gateway holds a piece of 6 characters of the key.
+// The sink check (docs/security.md, "Threat model"): nothing that leaves a gateway holds a piece of 6 characters of the key.
 // Every output is checked in its final form; the round-7 counterbillys and keys spliced from real outputs.
 import { describe, expect, it } from 'vitest';
 import { createBillyGateway } from '../src/gateway.js';
