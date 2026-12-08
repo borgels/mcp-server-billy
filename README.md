@@ -97,7 +97,7 @@ A host application can run the tools in-process instead of over MCP, one instanc
 
 - Every caller acts with the rights of one Billy access token, which is tied to one company. Put per-user access control in a gateway in front of the server.
 - The token is sent only to Billy over `https`, and is redacted from errors, logs, the audit log and every result.
-- Text from Billy is treated as data, not as instructions.
+- Text from Billy can be written by anyone with access to it, so treat it as untrusted input.
 - Contacts and invoices contain personal data, which reaches the language model your client uses.
 
 The full security model is in [docs/security.md](docs/security.md). Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
