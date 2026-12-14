@@ -19,6 +19,7 @@ import {
   BILLY_TOOLS,
   executeTool,
   findTool,
+  fitsOutputForm,
   isToolOff,
   logFieldValue,
   validateCall,
@@ -103,6 +104,13 @@ export interface GatewayToolDefinition {
   riskLevel: GatewayRiskLevel;
   enabledByDefault: boolean;
   inputSchema: GatewayJsonObject;
+  /**
+   * The fixed form of the tool's answer (MCP outputSchema), as JSON Schema with an object root, on the tools whose
+   * answer the server composes itself (overdue_by_customer, key_figures, bills_due). A successful call returns its data
+   * as `structuredContent` in this form, so a host can list the form and check each answer against it. Absent on the
+   * tools that pass Billy's own records on.
+   */
+  outputSchema?: GatewayJsonObject;
   /** Present on a batch tool only (see GatewayBatch). */
   batch?: GatewayBatch;
 }
@@ -144,6 +152,8 @@ export interface GatewayToolCatalogEntry {
   readonly riskLevel: GatewayRiskLevel;
   readonly enabledByDefault: boolean;
   readonly inputSchema: { readonly [key: string]: GatewayReadonlyJsonValue };
+  /** The fixed form of the tool's answer, when it has one (see GatewayToolDefinition.outputSchema). */
+  readonly outputSchema?: { readonly [key: string]: GatewayReadonlyJsonValue };
   /** Present on a batch tool only (see GatewayBatch). */
   readonly batch?: GatewayBatch;
   readonly upstream: readonly GatewayUpstreamOperation[];
@@ -215,6 +225,7 @@ function toGatewayDefinition(tool: ToolDefinition): GatewayToolDefinition {
     riskLevel: tool.riskLevel ?? (tool.annotations.readOnlyHint ? 'read' : tool.annotations.destructiveHint ? 'destructive' : 'write'),
     enabledByDefault: tool.annotations.readOnlyHint,
     inputSchema: toGatewayJsonSchema(tool),
+    ...(tool.outputSchema ? { outputSchema: structuredClone(tool.outputSchema) as GatewayJsonObject } : {}),
     ...(tool.batch ? { batch: gatewayBatch(tool) } : {}),
   };
 }
@@ -503,6 +514,11 @@ function buildGateway(options: BillyGatewayOptions, accessToken: string) {
                 JSON.parse(JSON.stringify(redactDeep(redactDeep(result, redactor), redactor))) as GatewayToolResult,
               ),
             );
+            // An answer in a fixed form that no longer fits it after redaction (a value shared a piece with the key,
+            // say an amount) is withheld whole, never sent as if it were the form.
+            if (!final.isError && final.structuredContent !== undefined && !fitsOutputForm(toolOf(toolName), final.structuredContent)) {
+              return withheldResult();
+            }
             // A withheld batch never reads as if nothing happened: its rows may have been carried out.
             if (!leaksSecret(final, redactor)) return final;
             return isBatchTool(toolName) ? withheldBatchResult() : withheldResult();
@@ -544,6 +560,12 @@ function buildGateway(options: BillyGatewayOptions, accessToken: string) {
       return errorResult(formatUnknownError(error, redactor), failureMetadata(error));
     }
   }
+}
+
+/** The tool for a name, with or without the prefix. */
+function toolOf(toolName: unknown): ToolDefinition | undefined {
+  const name = typeof toolName === 'string' ? toolName.trim() : '';
+  return name === '' ? undefined : findTool(`${TOOL_PREFIX}${stripPrefix(name)}`);
 }
 
 /** True for the name (with or without the prefix) of a batch tool. */

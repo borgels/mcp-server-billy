@@ -48,6 +48,8 @@ import {
   MAX_SCAN_RECORDS,
   registerPayment,
   sendInvoiceEmail,
+  SUMMARY_PAGE_SIZE,
+  SUMMARY_PAGES,
   updateContact,
   updateInvoiceDraft,
   updateProduct,
@@ -63,6 +65,19 @@ import {
   MAX_AMOUNT,
   RECORD_ID_PATTERN,
 } from '../billy/values.js';
+import { billsDueOutput, keyFiguresOutput, overdueByCustomerOutput } from '../billy/output-schemas.js';
+import {
+  BILLS_DEFAULT_LIMIT,
+  BILLS_MAX_DAYS,
+  BILLS_MAX_LIMIT,
+  billsDueAnswer,
+  billsSpan,
+  keyFiguresAnswer,
+  OVERDUE_DEFAULT_LIMIT,
+  OVERDUE_MAX_LIMIT,
+  overdueByCustomerAnswer,
+  todayInDenmark,
+} from '../billy/summaries.js';
 
 type ToolAnnotations = typeof READ_TOOL_ANNOTATIONS | typeof WRITE_TOOL_ANNOTATIONS | typeof DELETE_DRAFT_ANNOTATIONS;
 
@@ -168,6 +183,12 @@ export interface ToolDefinition<S extends z.ZodRawShape = z.ZodRawShape> {
    * one outcome per row. Published as `batch` in the gateway catalog.
    */
   batch?: BatchSpec;
+  /**
+   * The fixed form of the answer (MCP outputSchema), as JSON Schema with an object root, on the tools whose answer the
+   * server composes itself (src/billy/output-schemas.ts). Published in the gateway catalog; the handler's answer is the
+   * gateway's `structuredContent` in this form.
+   */
+  outputSchema?: { readonly [key: string]: unknown };
   /** Cross-field checks the schema shape cannot express. Returns a refusal or undefined. */
   check?: (input: Record<string, unknown>) => string | undefined;
   /**
@@ -418,6 +439,77 @@ const BASE_TOOLS: ToolDefinition[] = [
     summary: 'Fetched bill.',
     upstream: [{ access: 'read', method: 'GET', path: '/bills/{billId}' }],
     handler: async (client, input) => getBill(client, input),
+  }),
+  defineTool({
+    name: 'billy_overdue_by_customer',
+    title: 'Who owes us money (Billy)',
+    description: `Who owes us money: the approved invoices that are overdue (due before today in Denmark) and not paid, summed per customer and sorted by what is left to pay, largest first. Per customer: the customer's number and name, what is left to pay in the base currency (Billy's balance, after part payments and credit notes), the number of overdue invoices, the oldest due date and how many days overdue it is today. Also the overdue amount by age (1-30, 31-60, 61-90, over 90 days). Totals cover all customers; limit (default ${OVERDUE_DEFAULT_LIMIT}, at most ${OVERDUE_MAX_LIMIT}) caps the list. An invoice in another currency is counted in notInBaseCurrency and left out of the sums; complete is false when there were more than ${SUMMARY_PAGE_SIZE} unpaid invoices. Only sums per customer; no invoice lines, texts or addresses.`,
+    inputShape: {
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(OVERDUE_MAX_LIMIT)
+        .optional()
+        .describe(`The most customers to list, largest overdue amount first (default ${OVERDUE_DEFAULT_LIMIT}). The totals cover all customers.`),
+    },
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Summed the overdue invoices per customer.',
+    upstream: [
+      { access: 'read', method: 'GET', path: '/invoices' },
+      { access: 'read', method: 'GET', path: '/organization' },
+      { access: 'read', method: 'GET', path: '/contacts/{contactId}' },
+    ],
+    outputSchema: overdueByCustomerOutput,
+    handler: async (client, input) => overdueByCustomerAnswer(client, input),
+  }),
+  defineTool({
+    name: 'billy_key_figures',
+    title: 'Key figures (Billy)',
+    description: `The invoices as they are now: what customers owe in all (the approved invoices with something left to pay, including VAT, in the base currency) and how many, and how much of it is overdue (due before today in Denmark). Billy's API has no report of turnover or result, so those are not given: use list_postings for the books. An invoice in another currency is counted in notInBaseCurrency and left out of the sums; complete is false when there were more than ${SUMMARY_PAGE_SIZE} unpaid invoices. Only sums.`,
+    inputShape: {},
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: false,
+    summary: 'Summed the unpaid and overdue invoices.',
+    upstream: [
+      { access: 'read', method: 'GET', path: '/invoices' },
+      { access: 'read', method: 'GET', path: '/organization' },
+    ],
+    outputSchema: keyFiguresOutput,
+    handler: async client => keyFiguresAnswer(client),
+  }),
+  defineTool({
+    name: 'billy_bills_due',
+    title: 'Bills falling due (Billy)',
+    description: `Which bills fall due: the approved, unpaid bills from suppliers whose due date is from fromDate (default today in Denmark) to toDate (default the Sunday that ends that week, at most ${BILLS_MAX_DAYS} days), with what is left to pay in the base currency (Billy's balance). Per day: the sum and the number of bills, for every day in the span. The largest bills (limit, default ${BILLS_DEFAULT_LIMIT}, at most ${BILLS_MAX_LIMIT}) with the supplier's number and name, the amount and the due date. Totals cover all bills in the span. A bill in another currency is counted in notInBaseCurrency and left out of the sums. Only sums and the supplier per bill; no lines, texts or bank details.`,
+    inputShape: {
+      fromDate: dateSchema.optional().describe('The first due date to count, YYYY-MM-DD (default today in Denmark).'),
+      toDate: dateSchema
+        .optional()
+        .describe(`The last due date to count, YYYY-MM-DD (default the Sunday that ends fromDate's week). At most ${BILLS_MAX_DAYS} days from fromDate, both counted.`),
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(BILLS_MAX_LIMIT)
+        .optional()
+        .describe(`The most bills to list, largest first (default ${BILLS_DEFAULT_LIMIT}). The totals and the days cover all bills.`),
+    },
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Summed the bills falling due.',
+    upstream: [
+      { access: 'read', method: 'GET', path: '/bills' },
+      { access: 'read', method: 'GET', path: '/organization' },
+      { access: 'read', method: 'GET', path: '/contacts/{contactId}' },
+    ],
+    outputSchema: billsDueOutput,
+    check: input => {
+      const span = billsSpan(input as { fromDate?: string; toDate?: string }, todayInDenmark());
+      return typeof span === 'string' ? span : undefined;
+    },
+    handler: async (client, input) => billsDueAnswer(client, input),
   }),
   defineTool({
     name: 'billy_list_accounts',
@@ -1061,6 +1153,23 @@ export function validateCall(tool: ToolDefinition, input: unknown): { ok: true; 
   return tool.check?.(data) ? { ok: false } : { ok: true, data };
 }
 
+const outputForms = new Map<string, z.ZodType>();
+
+/**
+ * Whether a successful answer still fits the tool's fixed form, checked on the final, redacted copy: redaction can turn
+ * a number that shares digits with the key into a text, and such an answer must not go out as if it were the form.
+ * True for a tool without a fixed form.
+ */
+export function fitsOutputForm(tool: ToolDefinition | undefined, data: unknown): boolean {
+  if (!tool?.outputSchema) return true;
+  let form = outputForms.get(tool.name);
+  if (!form) {
+    form = z.fromJSONSchema(tool.outputSchema as never);
+    outputForms.set(tool.name, form);
+  }
+  return form.safeParse(data).success;
+}
+
 export function findTool(name: string): ToolDefinition | undefined {
   return BILLY_TOOLS.find(tool => tool.name === name);
 }
@@ -1141,10 +1250,13 @@ export function registerTools(server: McpServer, client: RedactingClient): void 
         title: tool.title,
         description: tool.description,
         inputSchema: tool.inputSchema,
+        // The fixed form of the answer (overdue_by_customer, key_figures, bills_due): advertised here as on the
+        // gateway, and every successful answer carries it as structuredContent, which the SDK checks against it.
+        ...(tool.outputSchema ? { outputSchema: z.fromJSONSchema(tool.outputSchema as never) } : {}),
         annotations: tool.annotations,
       },
       async (input: Record<string, unknown>) => {
-        let result: { content: Array<{ type: 'text'; text: string }>; isError?: true };
+        let result: { content: Array<{ type: 'text'; text: string }>; structuredContent?: Record<string, unknown>; isError?: true };
         try {
           // In a scope with this server's redactor, like a gateway call: audit records and context are redacted.
           const data = await runInCallScope({ redactor: client.redactor }, () => executeTool(tool, client, input));
@@ -1155,8 +1267,10 @@ export function registerTools(server: McpServer, client: RedactingClient): void 
           // Central redaction with this instance's secrets: no error text reaches the client unredacted.
           result = { isError: true, content: [{ type: 'text' as const, text: formatUnknownError(error, client.redactor) }] };
         }
-        // The same last check as the gateway: a result that still holds a piece of the token is withheld whole. A
+        // The same last checks as the gateway: an answer that no longer fits its fixed form after redaction (a value
+        // shared a piece with the token), or a result that still holds a piece of the token, is withheld whole. A
         // withheld batch never reads as if nothing happened: its rows may have been carried out.
+        if (result.structuredContent !== undefined && !fitsOutputForm(tool, result.structuredContent)) return withheldResult();
         if (!leaksSecret(result, client.redactor)) return result;
         return tool.batch ? withheldBatchResult() : withheldResult();
       },
@@ -1305,7 +1419,10 @@ export function compactJson(data: unknown): string {
   return JSON.stringify(data ?? null);
 }
 
-function mcpToolResult(tool: ToolDefinition, data: unknown): { content: Array<{ type: 'text'; text: string }>; isError?: true } {
+function mcpToolResult(
+  tool: ToolDefinition,
+  data: unknown,
+): { content: Array<{ type: 'text'; text: string }>; structuredContent?: Record<string, unknown>; isError?: true } {
   const content: Array<{ type: 'text'; text: string }> = [{ type: 'text', text: compactJson(data) }];
   // A batch says first what happened to its rows (src/batch.ts). It is an error only when every row certainly failed.
   const batch = asBatchOutcome(tool, data);
@@ -1313,5 +1430,10 @@ function mcpToolResult(tool: ToolDefinition, data: unknown): { content: Array<{ 
   if (tool.returnsUpstreamContent) {
     content.push({ type: 'text', text: UNTRUSTED_RESULT_NOTE });
   }
-  return batch && batchChangedNothing(batch) ? { isError: true, content } : { content };
+  if (batch && batchChangedNothing(batch)) return { isError: true, content };
+  // A tool with a fixed form gives its answer as data too; the text holds the same JSON for clients that read text.
+  if (tool.outputSchema && data !== null && typeof data === 'object' && !Array.isArray(data)) {
+    return { content, structuredContent: data as Record<string, unknown> };
+  }
+  return { content };
 }

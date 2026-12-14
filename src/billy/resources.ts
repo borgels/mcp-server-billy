@@ -1240,3 +1240,84 @@ export async function listTaxRates(client: UpstreamClient, input: { includeInact
     complete,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Reads for the summaries (src/billy/summaries.ts): open invoices and bills, the contacts named in them, the base
+// currency. Nothing is kept between calls.
+
+/** Records read per page for the summaries (Billy's largest page). */
+export const SUMMARY_PAGE_SIZE = MAX_PAGE_SIZE;
+/** The most pages a summary reads in one call; past it the answer says complete: false. */
+export const SUMMARY_PAGES = 20;
+
+/**
+ * Every page of an approved, unpaid list (`/invoices` or `/bills` with `state=approved&isPaid=false`, the filters the
+ * documentation names), at most SUMMARY_PAGES pages, each record checked and shaped to its row fields. `complete` is
+ * true only when the whole list came on one page; the records read so far are always returned.
+ */
+export async function readOpen(
+  client: UpstreamClient,
+  kind: 'invoices' | 'bills',
+  query: Record<string, QueryValue> = {},
+): Promise<{ records: Json[]; complete: boolean }> {
+  const fields = kind === 'invoices' ? INVOICE_ROW : BILL_ROW;
+  const records: Json[] = [];
+  // The list can change while it is read, and Billy's API gives no snapshot to read it from: a document can move from
+  // one page to another between two requests. So an answer read over more than one page is never complete (its sums
+  // are still given, as read), and a document that shows up twice is counted once.
+  const seen = new Set<string>();
+  const done = (complete: boolean, pagesRead: number) => ({ records, complete: complete && pagesRead === 1 });
+  for (let page = 1; page <= SUMMARY_PAGES; page += 1) {
+    const body = await get(client, `/${kind}`, { ...query, state: 'approved', isPaid: false, page, pageSize: SUMMARY_PAGE_SIZE });
+    const rows = list(body, kind).map(record => pick(record, fields));
+    for (const row of rows) {
+      const id = typeof row.id === 'string' || typeof row.id === 'number' ? String(row.id) : null;
+      if (id !== null && seen.has(id)) continue;
+      if (id !== null) seen.add(id);
+      records.push(row);
+    }
+    const meta = paging(body);
+    // An answer for another page than the one asked for: what was read cannot be trusted to cover the list.
+    if (typeof meta?.page === 'number' && meta.page !== page) return done(false, page);
+    const pageSize = typeof meta?.pageSize === 'number' && meta.pageSize > 0 ? meta.pageSize : null;
+    const total = typeof meta?.total === 'number' && meta.total >= 0 ? meta.total : null;
+    // The page count as given, or worked out from the total and the page size Billy says it used.
+    const pageCount =
+      typeof meta?.pageCount === 'number' ? meta.pageCount : total !== null && pageSize !== null ? Math.ceil(total / pageSize) : null;
+    // An empty page ends the list, unless the page count says more pages follow: then the sums may be short.
+    if (rows.length === 0) return done((pageCount === null || page >= pageCount) && (total === null || records.length >= total), page);
+    // Without a page count, a full page may have more after it: read on, and stop only on a page shorter than the
+    // page size Billy says it used (or the one asked for).
+    const last = pageCount !== null ? page >= pageCount : rows.length < (pageSize ?? SUMMARY_PAGE_SIZE);
+    // On the last page, a total larger than what was read means some were not read.
+    if (last) return done(total === null || records.length >= total, page);
+  }
+  return done(false, SUMMARY_PAGES);
+}
+
+/** The organization's base currency (`baseCurrencyId`), or null when Billy does not give an ISO 4217 code. */
+export async function baseCurrencyOf(client: UpstreamClient): Promise<string | null> {
+  const organization = pick(single(await get(client, '/organization'), 'organization'), ['baseCurrencyId']);
+  return isCurrency(organization.baseCurrencyId) ? organization.baseCurrencyId : null;
+}
+
+/**
+ * The number and name of each contact (GET /contacts/:id), at most four requests at a time. Only `contactNo` and
+ * `name` leave here.
+ */
+export async function contactNames(
+  client: UpstreamClient,
+  ids: readonly string[],
+): Promise<Map<string, { contactNo: string | null; name: string | null }>> {
+  const out = new Map<string, { contactNo: string | null; name: string | null }>();
+  const queue = [...new Set(ids)];
+  const text = (value: unknown) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
+  const worker = async () => {
+    for (let id = queue.shift(); id !== undefined; id = queue.shift()) {
+      const contact = pick(single(await get(client, idPath('contacts', id, 'contactId')), 'contact', id), ['contactNo', 'name']);
+      out.set(id, { contactNo: text(contact.contactNo), name: text(contact.name) });
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, queue.length) }, worker));
+  return out;
+}

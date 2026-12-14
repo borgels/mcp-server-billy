@@ -31,8 +31,8 @@ export function stubFetch(routes: Record<string, Stub>) {
   });
 }
 
-export function makeClient(fetchImpl: unknown) {
-  return new BillyClient({ accessToken: 'test-api-key', baseUrl: BASE, fetchImpl: fetchImpl as typeof fetch });
+export function makeClient(fetchImpl: unknown, accessToken = 'test-api-key') {
+  return new BillyClient({ accessToken, baseUrl: BASE, fetchImpl: fetchImpl as typeof fetch });
 }
 
 export async function connect(routes: Record<string, Stub> = {}) {

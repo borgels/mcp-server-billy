@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.7.0
+
+Overviews in a fixed answer form (MCP `outputSchema`), in the same form as the
+matching tools of the other accounting servers, so a host can draw the same
+card from each. Against answers shaped as Billy's API documentation shows them;
+not tried against a live company.
+
+- New read tool `overdue_by_customer`: who owes us money. The approved, unpaid
+  invoices due before today in Denmark, summed per customer (the customer's
+  number and name, what is left to pay, the number of invoices, the oldest due
+  date and days overdue), largest first, at most `limit` (default 10, at most
+  50); totals for all customers, and the amount by age (1-30, 31-60, 61-90,
+  over 90 days).
+- New read tool `key_figures`: `invoicesNow` (unpaid and overdue in all,
+  including VAT, with counts). Billy's API has no report of turnover or result,
+  so no figures for a period are given.
+- New read tool `bills_due`: the approved, unpaid bills due from `fromDate`
+  (default today) to `toDate` (default the Sunday that ends the week, at most
+  31 days), per day for every day in the span, and the largest with the
+  supplier's number and name.
+- Amounts are Billy's `balance` (after part payments and credit notes) in the
+  company's base currency, rounded to two decimals; a document in another
+  currency is never converted, but counted in `notInBaseCurrency`. At most 20
+  pages of 1000 are read, and `complete` is true only when the whole list came
+  on one page: Billy's API gives no snapshot, so a list read over several pages
+  may have changed between them (a document seen twice is counted once). `complete` is also
+  false when a document has no state, balance, currency or due date (it is never read
+  as nothing owed), when a document has no customer or supplier (each is then
+  counted on its own, never merged), or when the base currency is unknown and
+  documents were left out. Every open document is read and filtered by date
+  here, so one without a due date is not hidden by a filter at Billy. Without a
+  page count, reading goes on past a full page; an empty page before the page
+  count ends, or an answer for another page, gives `complete: false`. Nothing
+  is kept between calls.
+- A figure that is not known is never 0: in `key_figures` it is `null`
+  (unpaid when an open invoice has no balance, overdue also when one has no
+  due date), and without a base currency `overdue_by_customer` and
+  `bills_due` refuse instead of showing 0.
+- `outputSchema` on these three tools in the catalog, on the gateway and on
+  the stdio and HTTP servers; every successful answer is `structuredContent`
+  in that form (the text holds the same JSON). An answer that no longer fits
+  its form after redaction (a value shared a piece with the key) is withheld
+  whole, on both. Without a page count, the page size and total Billy gives
+  decide whether more pages follow.
+
 ## 0.6.0
 
 Changes in batch (#25), with `src/batch.ts` from the server template: one call

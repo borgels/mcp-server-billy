@@ -15,6 +15,9 @@ Reads (on by default):
 | `billy_list_products` / `billy_get_product` | Products with prices per currency. |
 | `billy_list_invoices` / `billy_get_invoice` | Invoices and credit notes, with Billy's documented filters; one with its lines. |
 | `billy_list_bills` / `billy_get_bill` | Bills from suppliers; one with its lines. |
+| `billy_overdue_by_customer` | Who owes us money: the overdue, unpaid invoices summed per customer (number, name, amount left, count, oldest due date, days overdue) and by age (1-30, 31-60, 61-90, over 90 days). Fixed answer form (`outputSchema`). |
+| `billy_key_figures` | The invoices now: unpaid and overdue in all, including VAT, in the base currency. Billy's API has no report of turnover or result, so none is given. Fixed answer form. |
+| `billy_bills_due` | Bills falling due from a date (default today) to a date (default Sunday, at most 31 days): per day, and the largest with the supplier. Fixed answer form. |
 | `billy_list_accounts` | The chart of accounts. Bank account numbers and IBANs only as their last four characters. |
 | `billy_list_postings` | Postings, by account, transaction, dates and text. |
 | `billy_list_daybooks` / `billy_list_daybook_transactions` | Daybooks (kassekladder) and their transactions with lines. |
@@ -57,3 +60,5 @@ Every row is checked before anything is sent: its fields against the row tool's 
 An answer without the root key the documentation describes (`{ invoice: ... }`, `{ invoices: [...] }`), a record without an id or with another id than the one asked for, an object or a list where Billy's documentation has a single value, a list (also an embedded one: lines, contact persons, prices) with any entry that is not a record, or a write answer without the changed record, is an error, not an empty or partial result.
 
 Lists without documented filters in Billy (contacts, products, accounts, daybooks, VAT rates) are read to the end, at most 5,000 records, and filtered by the server; `complete` is false when there were more. Billy ignores unknown query parameters rather than refusing them, so the server sends only the filters Billy documents.
+
+The three summaries read the approved, unpaid invoices or bills (at most 20 pages of 1000; `complete` is false past that), take Billy's `balance` (what is left after part payments and credit notes) in the company's base currency, and never convert: a document in another currency is counted in `notInBaseCurrency` and left out of the sums. Amounts are numbers rounded to two decimals, dates YYYY-MM-DD, numbers the company chose strings, and a value Billy does not give null. The forms are in `src/billy/output-schemas.ts` and published as `outputSchema` in the gateway catalog.

@@ -39,6 +39,11 @@ Uses `billy_register_payment`.
 
 Uses `billy_list_bills`.
 
+**"Who owes us money?"**
+> 2 customers owe 6,250.75 kr. that is overdue. Fiktiv Handel owes 5,000.00 kr., 135 days overdue.
+
+Uses `billy_overdue_by_customer`.
+
 ## Tools
 
 | Area | What the assistant can do |
@@ -46,6 +51,7 @@ Uses `billy_list_bills`.
 | Contacts and products | Read; create and update, also many at once |
 | Invoices | Read; draft, change a draft, approve, e-mail, credit with a draft credit note, delete a draft that was never approved or sent |
 | Bills | Read; draft, attach the supplier's invoice, approve, delete a draft |
+| Overviews | Who owes us money, unpaid and overdue invoices now, bills falling due this week |
 | Payments | Register that an invoice or bill was paid (moves no money), also many at once |
 | Books | Chart of accounts, postings, daybooks and VAT rates (read); a draft daybook transaction |
 
