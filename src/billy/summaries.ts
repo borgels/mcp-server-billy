@@ -69,17 +69,18 @@ export function endOfWeek(date: string): string {
 export function owedCents(record: Json, baseCurrency: string | null): number | null | undefined {
   if (record.state !== 'approved' || record.isPaid === true) return 0;
   // No balance on an approved, unpaid document: what is left is not known, which is not the same as nothing left.
-  if (typeof record.balance !== 'number' || !Number.isFinite(record.balance)) return null;
-  const balance = record.balance;
-  if (balance <= 0) return 0;
+  // The currency first: a document in another currency is counted in notInBaseCurrency, balance or not.
+  const known = typeof record.balance === 'number' && Number.isFinite(record.balance);
+  if (known && (record.balance as number) <= 0) return 0;
   if (baseCurrency === null || record.currencyId !== baseCurrency) return undefined;
-  const cents = toCents(balance);
+  if (!known) return null;
+  const cents = toCents(record.balance as number);
   return cents > 0 ? cents : 0;
 }
 
 /**
- * Whether the sums cover everything: every page was read, every document read had a balance, and the base currency is
- * known whenever there was something to sum (without it nothing can be summed).
+ * Whether the sums cover everything: every page was read, every document read had a balance and a due date, and the
+ * base currency is known whenever there was something to sum (without it nothing can be summed).
  */
 const isComplete = (options: { complete: boolean; baseCurrency: string | null }, unknownBalance: number, notInBase: number): boolean =>
   options.complete && unknownBalance === 0 && (options.baseCurrency !== null || notInBase === 0);
@@ -119,8 +120,8 @@ interface Group {
 
 /**
  * Groups the overdue invoices (approved, unpaid, due before today) per customer. Names are filled in afterwards, for
- * the customers listed only. An invoice without a due date is not overdue in Billy's sense and is not counted: Billy
- * always gives one on an approved invoice, so ageUnknown stays at zero.
+ * the customers listed only. An invoice without a due date cannot be placed as overdue or not: it is not counted, and
+ * the answer says complete: false (Billy gives one on every approved invoice, so ageUnknown stays at zero).
  */
 export function overdueByCustomer(
   invoices: readonly Json[],
@@ -131,7 +132,12 @@ export function overdueByCustomer(
   let notInBaseCurrency = 0;
   let unknownBalance = 0;
   for (const invoice of invoices) {
-    if (!isInvoice(invoice) || !isIsoDate(invoice.dueDate) || invoice.dueDate >= options.today) continue;
+    if (!isInvoice(invoice)) continue;
+    if (!isIsoDate(invoice.dueDate)) {
+      if (owedCents(invoice, options.baseCurrency) !== 0) unknownBalance += 1;
+      continue;
+    }
+    if (invoice.dueDate >= options.today) continue;
     const cents = owedCents(invoice, options.baseCurrency);
     if (cents === null) {
       unknownBalance += 1;
@@ -184,6 +190,16 @@ export function overdueByCustomer(
   };
 }
 
+/**
+ * Without the base currency, open documents cannot be summed: the totals would read 0 for amounts that are not known.
+ * The form has no room for an unknown total, so the answer is refused instead (Billy gives every company one).
+ */
+function refuseWithoutBaseCurrency(result: { currency: string | null; notInBaseCurrency: number }): void {
+  if (result.currency === null && result.notInBaseCurrency > 0) {
+    throw new Error("Billy gave no base currency for the company, so the open amounts cannot be summed. Try again later, or read the documents with the list tools.");
+  }
+}
+
 /** overdue_by_customer: reads the open invoices and the base currency, then the listed customers' number and name. */
 export async function overdueByCustomerAnswer(client: UpstreamClient, input: { limit?: number }): Promise<OverdueByCustomer> {
   const today = todayInDenmark();
@@ -191,6 +207,7 @@ export async function overdueByCustomerAnswer(client: UpstreamClient, input: { l
   const { records, complete } = await readOpen(client, 'invoices', { maxDueDate: addDays(today, -1) });
   const baseCurrency = await baseCurrencyOf(client);
   const { result, contactIds } = overdueByCustomer(records, { today, baseCurrency, complete, limit: input.limit ?? OVERDUE_DEFAULT_LIMIT });
+  refuseWithoutBaseCurrency(result);
   const names = await contactNames(client, contactIds.filter((id): id is string => id !== null));
   result.customers.forEach((row, i) => {
     const id = contactIds[i];
@@ -206,10 +223,15 @@ export interface KeyFigures {
   asOf: string;
   complete: boolean;
   notInBaseCurrency: number;
-  invoicesNow: { unpaidGross: number; unpaidCount: number; overdueGross: number; overdueCount: number };
+  invoicesNow: { unpaidGross: number | null; unpaidCount: number | null; overdueGross: number | null; overdueCount: number | null };
 }
 
-/** The approved, unpaid invoices now: all of them, and those due before today. Amounts include VAT. */
+/**
+ * The approved, unpaid invoices now: all of them, and those due before today. Amounts include VAT. A figure that cannot
+ * be known is null, never 0: unpaid when an open invoice has no balance (or the base currency is not known and there
+ * are open invoices), overdue also when an open invoice has no due date or one before today without a balance. Past
+ * the pages read the figures cover only those read, and complete is false.
+ */
 export function invoicesNow(
   invoices: readonly Json[],
   options: { today: string; baseCurrency: string | null; complete: boolean },
@@ -220,11 +242,15 @@ export function invoicesNow(
   let overdueCount = 0;
   let notInBaseCurrency = 0;
   let unknownBalance = 0;
+  let unpaidUnknown = false;
+  let overdueUnknown = false;
   for (const invoice of invoices) {
     if (!isInvoice(invoice)) continue;
     const cents = owedCents(invoice, options.baseCurrency);
     if (cents === null) {
       unknownBalance += 1;
+      unpaidUnknown = true;
+      if (!isIsoDate(invoice.dueDate) || invoice.dueDate < options.today) overdueUnknown = true;
       continue;
     }
     if (cents === undefined) {
@@ -234,17 +260,28 @@ export function invoicesNow(
     if (cents === 0) continue;
     unpaid += cents;
     unpaidCount += 1;
-    if (isIsoDate(invoice.dueDate) && invoice.dueDate < options.today) {
+    if (!isIsoDate(invoice.dueDate)) {
+      // Whether it is overdue is not known: the overdue sum is not known either.
+      unknownBalance += 1;
+      overdueUnknown = true;
+    } else if (invoice.dueDate < options.today) {
       overdue += cents;
       overdueCount += 1;
     }
   }
+  // Without the base currency nothing open could be summed: every figure is unknown.
+  if (options.baseCurrency === null && notInBaseCurrency > 0) unpaidUnknown = overdueUnknown = true;
   return {
     currency: options.baseCurrency,
     asOf: options.today,
     complete: isComplete(options, unknownBalance, notInBaseCurrency),
     notInBaseCurrency,
-    invoicesNow: { unpaidGross: fromCents(unpaid), unpaidCount, overdueGross: fromCents(overdue), overdueCount },
+    invoicesNow: {
+      unpaidGross: unpaidUnknown ? null : fromCents(unpaid),
+      unpaidCount: unpaidUnknown ? null : unpaidCount,
+      overdueGross: overdueUnknown ? null : fromCents(overdue),
+      overdueCount: overdueUnknown ? null : overdueCount,
+    },
   };
 }
 
@@ -289,7 +326,13 @@ export function billsDue(
   let notInBaseCurrency = 0;
   let unknownBalance = 0;
   for (const bill of bills) {
-    if (bill.type === 'creditNote' || !isIsoDate(bill.dueDate) || bill.dueDate < options.fromDate || bill.dueDate > options.toDate) continue;
+    if (bill.type === 'creditNote') continue;
+    if (!isIsoDate(bill.dueDate)) {
+      // When it falls due is not known: it may belong in the span.
+      if (owedCents(bill, options.baseCurrency) !== 0) unknownBalance += 1;
+      continue;
+    }
+    if (bill.dueDate < options.fromDate || bill.dueDate > options.toDate) continue;
     const cents = owedCents(bill, options.baseCurrency);
     if (cents === null) {
       unknownBalance += 1;
@@ -344,6 +387,7 @@ export async function billsDueAnswer(
     complete,
     limit: input.limit ?? BILLS_DEFAULT_LIMIT,
   });
+  refuseWithoutBaseCurrency(result);
   const names = await contactNames(client, contactIds.filter((id): id is string => id !== null));
   result.bills.forEach((row, i) => {
     const id = contactIds[i];

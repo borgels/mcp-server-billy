@@ -2,11 +2,14 @@
 // answer they give fits it. Against answers shaped as Billy's API documentation shows them (https://www.billy.dk/api:
 // the invoices, bills, contacts and organization resources, paging in meta.paging). Not from a live company; the names
 // are made up.
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { billyGatewayTools, billyToolCatalog, createBillyGateway, type GatewayJsonObject } from '../src/gateway.js';
 import { billsDue, billsSpan, endOfWeek, invoicesNow, overdueByCustomer, todayInDenmark } from '../src/billy/summaries.js';
-import { BASE } from './helpers.js';
+import { createServer } from '../src/server.js';
+import { BASE, makeClient } from './helpers.js';
 
 const TOKEN = 'tttt-gggg-wwww-vvvv-1';
 const FORMED = ['overdue_by_customer', 'key_figures', 'bills_due'];
@@ -73,13 +76,16 @@ const CONTACTS: Record<string, { id: string; name: string; contactNo: string | n
   s2: { id: 's2', name: 'Strøm A/S', contactNo: 'L-8' },
 };
 
-function billy(options: { pageCount?: number | null; invoices?: unknown[] } = {}) {
+function billy(options: { pageCount?: number | null; invoices?: unknown[]; baseCurrencyId?: string | null } = {}) {
   const calls: { path: string; query: URLSearchParams }[] = [];
   const fetchImpl = vi.fn(async (input: string | URL | Request) => {
     const url = new URL(String(input));
     const path = url.pathname.slice(new URL(BASE).pathname.length);
     calls.push({ path, query: url.searchParams });
-    if (path === '/organization') return Response.json({ organization: { id: 'o1', name: 'Eksempel ApS', baseCurrencyId: 'DKK' } });
+    if (path === '/organization') {
+      const baseCurrencyId = options.baseCurrencyId === undefined ? 'DKK' : options.baseCurrencyId;
+      return Response.json({ organization: { id: 'o1', name: 'Eksempel ApS', baseCurrencyId } });
+    }
     if (path === '/invoices') {
       const pageCount = options.pageCount === undefined ? 1 : options.pageCount;
       const paging = pageCount === null ? {} : { page: Number(url.searchParams.get('page')), pageCount, pageSize: 1000, total: 7 };
@@ -91,7 +97,7 @@ function billy(options: { pageCount?: number | null; invoices?: unknown[] } = {}
     return Response.json({ errorMessage: 'not found' }, { status: 404 });
   });
   const gw = createBillyGateway({ accessToken: TOKEN, baseUrl: BASE, maxAttempts: 1, fetchImpl: fetchImpl as unknown as typeof fetch });
-  return { gw, calls };
+  return { gw, calls, fetchImpl };
 }
 
 describe('outputSchema', () => {
@@ -210,6 +216,48 @@ describe('outputSchema', () => {
     expect(calls).toHaveLength(0);
   });
 
+  it('advertises the form and answers with structuredContent on the MCP server too', async () => {
+    const { fetchImpl } = billy();
+    const server = createServer({ client: makeClient(fetchImpl) });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const mcp = new Client({ name: 'test', version: '0.0.0' });
+    await Promise.all([server.connect(serverTransport), mcp.connect(clientTransport)]);
+    const { tools } = await mcp.listTools();
+    const formed = FORMED.map(name => `billy_${name}`);
+    expect(tools.filter(tool => tool.outputSchema).map(tool => tool.name).sort()).toEqual([...formed].sort());
+    for (const name of FORMED) {
+      const listed = tools.find(tool => tool.name === `billy_${name}`)!;
+      expect(listed.outputSchema?.required, name).toEqual(formOf(name).required);
+      const result = await mcp.callTool({ name: `billy_${name}`, arguments: {} });
+      expect(result.isError, name).toBeFalsy();
+      expect(fits(name, result.structuredContent), name).toBe(true);
+      const text = (result.content as { type: string; text: string }[])[0]!.text;
+      expect(JSON.parse(text), name).toEqual(result.structuredContent);
+    }
+    const figures = await mcp.callTool({ name: 'billy_key_figures', arguments: {} });
+    expect((figures.structuredContent as { invoicesNow: { unpaidGross: number } }).invoicesNow.unpaidGross).toBe(6650.75);
+    // A refusal is an error without data, also on a tool with a fixed form.
+    const refused = await mcp.callTool({ name: 'billy_bills_due', arguments: { fromDate: '2026-12-10', toDate: '2026-12-01' } });
+    expect(refused.isError).toBe(true);
+    expect(refused.structuredContent).toBeUndefined();
+    await mcp.close();
+  });
+
+  it('without the base currency: key_figures says null, never 0, and the other two refuse', async () => {
+    const { gw } = billy({ baseCurrencyId: null });
+    const figures = (await gw.callTool('key_figures', {})).structuredContent as Record<string, unknown>;
+    expect(fits('key_figures', figures)).toBe(true);
+    expect(figures.complete).toBe(false);
+    expect(figures.invoicesNow).toEqual({ unpaidGross: null, unpaidCount: null, overdueGross: null, overdueCount: null });
+    expect((await gw.callTool('overdue_by_customer', {})).isError).toBe(true);
+    expect((await gw.callTool('bills_due', {})).isError).toBe(true);
+    // With nothing open there is nothing to sum, and 0 is true.
+    const empty = billy({ baseCurrencyId: null, invoices: [] });
+    const none = (await empty.gw.callTool('overdue_by_customer', {})).structuredContent as Record<string, unknown>;
+    expect(none.complete).toBe(true);
+    expect(none.totals).toEqual({ overdueRemainder: 0, invoiceCount: 0, customerCount: 0 });
+  });
+
   it('fits the form when there is nothing at all', async () => {
     const { gw } = billy({ invoices: [] });
     for (const name of ['overdue_by_customer', 'key_figures']) {
@@ -229,7 +277,7 @@ describe('summaries (pure)', () => {
 
   it('leaves out every document when the base currency is unknown, and counts them', () => {
     const figures = invoicesNow(INVOICES, { today: '2026-12-14', baseCurrency: null, complete: true });
-    expect(figures.invoicesNow).toEqual({ unpaidGross: 0, unpaidCount: 0, overdueGross: 0, overdueCount: 0 });
+    expect(figures.invoicesNow).toEqual({ unpaidGross: null, unpaidCount: null, overdueGross: null, overdueCount: null });
     expect(figures.notInBaseCurrency).toBe(5);
   });
 
@@ -242,10 +290,35 @@ describe('summaries (pure)', () => {
     const noBalance = [invoice('n1', 'c1', '2026-12-01', 100, { balance: null }), invoice('n2', 'c2', '2026-12-01', 50)];
     const figures = invoicesNow(noBalance, { today: '2026-12-14', baseCurrency: 'DKK', complete: true });
     expect(figures.complete).toBe(false);
-    expect(figures.invoicesNow.unpaidCount).toBe(1);
+    expect(figures.invoicesNow).toEqual({ unpaidGross: null, unpaidCount: null, overdueGross: null, overdueCount: null });
+    // Not yet due and without a balance: what is overdue is still known.
+    const later = [invoice('n3', 'c1', '2026-12-20', 100, { balance: null }), invoice('n2', 'c2', '2026-12-01', 50)];
+    expect(invoicesNow(later, { today: '2026-12-14', baseCurrency: 'DKK', complete: true }).invoicesNow).toEqual({
+      unpaidGross: null,
+      unpaidCount: null,
+      overdueGross: 50,
+      overdueCount: 1,
+    });
     const { result } = overdueByCustomer(noBalance, { today: '2026-12-14', baseCurrency: 'DKK', complete: true, limit: 10 });
     expect(result.complete).toBe(false);
     expect(result.totals.invoiceCount).toBe(1);
+  });
+
+  it('counts a document in another currency in notInBaseCurrency, also without a balance', () => {
+    const eur = [invoice('e1', 'c1', '2026-12-01', 100, { balance: null, currencyId: 'EUR' })];
+    expect(invoicesNow(eur, { today: '2026-12-14', baseCurrency: 'DKK', complete: true }).notInBaseCurrency).toBe(1);
+    expect(overdueByCustomer(eur, { today: '2026-12-14', baseCurrency: 'DKK', complete: true, limit: 10 }).result.notInBaseCurrency).toBe(1);
+  });
+
+  it('says complete: false when an open document has no due date', () => {
+    const undated = [invoice('u1', 'c1', '2026-12-01', 100, { dueDate: null })];
+    const figures = invoicesNow(undated, { today: '2026-12-14', baseCurrency: 'DKK', complete: true });
+    expect(figures.complete).toBe(false);
+    expect(figures.invoicesNow).toEqual({ unpaidGross: 100, unpaidCount: 1, overdueGross: null, overdueCount: null });
+    expect(overdueByCustomer(undated, { today: '2026-12-14', baseCurrency: 'DKK', complete: true, limit: 10 }).result.complete).toBe(false);
+    const bill = [{ ...BILLS[0], dueDate: null }];
+    const due = billsDue(bill, { today: '2026-12-14', fromDate: '2026-12-14', toDate: '2026-12-20', baseCurrency: 'DKK', complete: true, limit: 10 });
+    expect(due.result.complete).toBe(false);
   });
 
   it('does not count a draft, a voided or a paid invoice', () => {

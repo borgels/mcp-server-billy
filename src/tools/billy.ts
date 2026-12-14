@@ -1233,10 +1233,13 @@ export function registerTools(server: McpServer, client: RedactingClient): void 
         title: tool.title,
         description: tool.description,
         inputSchema: tool.inputSchema,
+        // The fixed form of the answer (overdue_by_customer, key_figures, bills_due): advertised here as on the
+        // gateway, and every successful answer carries it as structuredContent, which the SDK checks against it.
+        ...(tool.outputSchema ? { outputSchema: z.fromJSONSchema(tool.outputSchema as never) } : {}),
         annotations: tool.annotations,
       },
       async (input: Record<string, unknown>) => {
-        let result: { content: Array<{ type: 'text'; text: string }>; isError?: true };
+        let result: { content: Array<{ type: 'text'; text: string }>; structuredContent?: Record<string, unknown>; isError?: true };
         try {
           // In a scope with this server's redactor, like a gateway call: audit records and context are redacted.
           const data = await runInCallScope({ redactor: client.redactor }, () => executeTool(tool, client, input));
@@ -1397,7 +1400,10 @@ export function compactJson(data: unknown): string {
   return JSON.stringify(data ?? null);
 }
 
-function mcpToolResult(tool: ToolDefinition, data: unknown): { content: Array<{ type: 'text'; text: string }>; isError?: true } {
+function mcpToolResult(
+  tool: ToolDefinition,
+  data: unknown,
+): { content: Array<{ type: 'text'; text: string }>; structuredContent?: Record<string, unknown>; isError?: true } {
   const content: Array<{ type: 'text'; text: string }> = [{ type: 'text', text: compactJson(data) }];
   // A batch says first what happened to its rows (src/batch.ts). It is an error only when every row certainly failed.
   const batch = asBatchOutcome(tool, data);
@@ -1405,5 +1411,10 @@ function mcpToolResult(tool: ToolDefinition, data: unknown): { content: Array<{ 
   if (tool.returnsUpstreamContent) {
     content.push({ type: 'text', text: UNTRUSTED_RESULT_NOTE });
   }
-  return batch && batchChangedNothing(batch) ? { isError: true, content } : { content };
+  if (batch && batchChangedNothing(batch)) return { isError: true, content };
+  // A tool with a fixed form gives its answer as data too; the text holds the same JSON for clients that read text.
+  if (tool.outputSchema && data !== null && typeof data === 'object' && !Array.isArray(data)) {
+    return { content, structuredContent: data as Record<string, unknown> };
+  }
+  return { content };
 }
