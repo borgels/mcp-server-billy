@@ -19,6 +19,7 @@ import {
   BILLY_TOOLS,
   executeTool,
   findTool,
+  fitsOutputForm,
   isToolOff,
   logFieldValue,
   validateCall,
@@ -513,6 +514,11 @@ function buildGateway(options: BillyGatewayOptions, accessToken: string) {
                 JSON.parse(JSON.stringify(redactDeep(redactDeep(result, redactor), redactor))) as GatewayToolResult,
               ),
             );
+            // An answer in a fixed form that no longer fits it after redaction (a value shared a piece with the key,
+            // say an amount) is withheld whole, never sent as if it were the form.
+            if (!final.isError && final.structuredContent !== undefined && !fitsOutputForm(toolOf(toolName), final.structuredContent)) {
+              return withheldResult();
+            }
             // A withheld batch never reads as if nothing happened: its rows may have been carried out.
             if (!leaksSecret(final, redactor)) return final;
             return isBatchTool(toolName) ? withheldBatchResult() : withheldResult();
@@ -554,6 +560,12 @@ function buildGateway(options: BillyGatewayOptions, accessToken: string) {
       return errorResult(formatUnknownError(error, redactor), failureMetadata(error));
     }
   }
+}
+
+/** The tool for a name, with or without the prefix. */
+function toolOf(toolName: unknown): ToolDefinition | undefined {
+  const name = typeof toolName === 'string' ? toolName.trim() : '';
+  return name === '' ? undefined : findTool(`${TOOL_PREFIX}${stripPrefix(name)}`);
 }
 
 /** True for the name (with or without the prefix) of a batch tool. */

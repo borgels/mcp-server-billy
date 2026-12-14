@@ -38,7 +38,10 @@ not tried against a live company.
   `bills_due` refuse instead of showing 0.
 - `outputSchema` on these three tools in the catalog, on the gateway and on
   the stdio and HTTP servers; every successful answer is `structuredContent`
-  in that form (the text holds the same JSON).
+  in that form (the text holds the same JSON). An answer that no longer fits
+  its form after redaction (a value shared a piece with the key) is withheld
+  whole, on both. Without a page count, the page size and total Billy gives
+  decide whether more pages follow.
 
 ## 0.6.0
 

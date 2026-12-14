@@ -1269,12 +1269,18 @@ export async function readOpen(
     const meta = paging(body);
     // An answer for another page than the one asked for: what was read cannot be trusted to cover the list.
     if (typeof meta?.page === 'number' && meta.page !== page) return { records, complete: false };
-    const pageCount = typeof meta?.pageCount === 'number' ? meta.pageCount : null;
+    const pageSize = typeof meta?.pageSize === 'number' && meta.pageSize > 0 ? meta.pageSize : null;
+    const total = typeof meta?.total === 'number' && meta.total >= 0 ? meta.total : null;
+    // The page count as given, or worked out from the total and the page size Billy says it used.
+    const pageCount =
+      typeof meta?.pageCount === 'number' ? meta.pageCount : total !== null && pageSize !== null ? Math.ceil(total / pageSize) : null;
     // An empty page ends the list, unless the page count says more pages follow: then the sums may be short.
-    if (rows.length === 0) return { records, complete: pageCount === null || page >= pageCount };
-    // Without a page count, a full page may have more after it: read on, and stop only on a short page.
-    const last = pageCount !== null ? page >= pageCount : rows.length < SUMMARY_PAGE_SIZE;
-    if (last) return { records, complete: true };
+    if (rows.length === 0) return { records, complete: (pageCount === null || page >= pageCount) && (total === null || records.length >= total) };
+    // Without a page count, a full page may have more after it: read on, and stop only on a page shorter than the
+    // page size Billy says it used (or the one asked for).
+    const last = pageCount !== null ? page >= pageCount : rows.length < (pageSize ?? SUMMARY_PAGE_SIZE);
+    // On the last page, a total larger than what was read means some were not read.
+    if (last) return { records, complete: total === null || records.length >= total };
   }
   return { records, complete: false };
 }

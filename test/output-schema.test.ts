@@ -98,8 +98,9 @@ function billy(
     if (path === '/invoices' && options.invoicePage) return Response.json(options.invoicePage(Number(url.searchParams.get('page'))));
     if (path === '/invoices') {
       const pageCount = options.pageCount === undefined ? 1 : options.pageCount;
-      const paging = pageCount === null ? {} : { page: Number(url.searchParams.get('page')), pageCount, pageSize: 1000, total: 7 };
-      return Response.json({ invoices: options.invoices ?? INVOICES, meta: { paging } });
+      const invoices = options.invoices ?? INVOICES;
+      const paging = pageCount === null ? {} : { page: Number(url.searchParams.get('page')), pageCount, pageSize: 1000, total: invoices.length };
+      return Response.json({ invoices, meta: { paging } });
     }
     if (path === '/bills') return Response.json({ bills: options.bills ?? BILLS, meta: { paging: { page: 1, pageCount: 1, pageSize: 1000, total: 3 } } });
     const contact = /^\/contacts\/(.+)$/.exec(path)?.[1];
@@ -290,8 +291,36 @@ describe('outputSchema', () => {
     expect(figures.complete).toBe(false);
     const other = billy({ invoicePage: () => ({ invoices: rows, meta: { paging: { page: 2, pageCount: 2, pageSize: 1000, total: 2 } } }) });
     expect(((await other.gw.callTool('key_figures', {})).structuredContent as Record<string, unknown>).complete).toBe(false);
+    // Without a page count, the page size and total Billy gives decide: two of three read is not complete.
+    const short = billy({ invoicePage: () => ({ invoices: [invoice('i1', 'c1', '2026-12-01', 100), invoice('i2', 'c1', '2026-12-01', 100)], meta: { paging: { page: 1, pageSize: 2, total: 3 } } }) });
+    expect(((await short.gw.callTool('key_figures', {})).structuredContent as Record<string, unknown>).complete).toBe(false);
+    const sized = billy({
+      invoicePage: page => ({ invoices: page === 1 ? [invoice('i1', 'c1', '2026-12-01', 100), invoice('i2', 'c1', '2026-12-01', 100)] : [invoice('i3', 'c1', '2026-12-01', 100)], meta: { paging: { page, pageSize: 2, total: 3 } } }),
+    });
+    const all = (await sized.gw.callTool('key_figures', {})).structuredContent as { complete: boolean; invoicesNow: { unpaidCount: number } };
+    expect(all.complete).toBe(true);
+    expect(all.invoicesNow.unpaidCount).toBe(3);
     const done = billy({ invoicePage: page => ({ invoices: page === 1 ? rows : [], meta: { paging: { page, pageCount: 1, pageSize: 1000, total: 1 } } }) });
     expect(((await done.gw.callTool('key_figures', {})).structuredContent as Record<string, unknown>).complete).toBe(true);
+  });
+
+  it('withholds an answer that no longer fits its form after redaction, on the gateway and the MCP server', async () => {
+    // A made-up key that shares six digits with an amount: the amount is redacted to a text and cannot be the form.
+    const key = 'kkkk-123456-zzzz';
+    const rows = [invoice('i1', 'c1', '2026-12-01', 123456)];
+    const { fetchImpl } = billy({ invoices: rows });
+    const gw = createBillyGateway({ accessToken: key, baseUrl: BASE, maxAttempts: 1, fetchImpl: fetchImpl as unknown as typeof fetch });
+    const result = await gw.callTool('key_figures', {});
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toBeUndefined();
+    const server = createServer({ client: makeClient(fetchImpl, key) });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const mcp = new Client({ name: 'test', version: '0.0.0' });
+    await Promise.all([server.connect(serverTransport), mcp.connect(clientTransport)]);
+    const answer = await mcp.callTool({ name: 'billy_key_figures', arguments: {} });
+    expect(answer.isError).toBe(true);
+    expect(answer.structuredContent).toBeUndefined();
+    await mcp.close();
   });
 
   it('fits the form when there is nothing at all', async () => {

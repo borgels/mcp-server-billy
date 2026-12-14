@@ -1153,6 +1153,23 @@ export function validateCall(tool: ToolDefinition, input: unknown): { ok: true; 
   return tool.check?.(data) ? { ok: false } : { ok: true, data };
 }
 
+const outputForms = new Map<string, z.ZodType>();
+
+/**
+ * Whether a successful answer still fits the tool's fixed form, checked on the final, redacted copy: redaction can turn
+ * a number that shares digits with the key into a text, and such an answer must not go out as if it were the form.
+ * True for a tool without a fixed form.
+ */
+export function fitsOutputForm(tool: ToolDefinition | undefined, data: unknown): boolean {
+  if (!tool?.outputSchema) return true;
+  let form = outputForms.get(tool.name);
+  if (!form) {
+    form = z.fromJSONSchema(tool.outputSchema as never);
+    outputForms.set(tool.name, form);
+  }
+  return form.safeParse(data).success;
+}
+
 export function findTool(name: string): ToolDefinition | undefined {
   return BILLY_TOOLS.find(tool => tool.name === name);
 }
@@ -1250,8 +1267,10 @@ export function registerTools(server: McpServer, client: RedactingClient): void 
           // Central redaction with this instance's secrets: no error text reaches the client unredacted.
           result = { isError: true, content: [{ type: 'text' as const, text: formatUnknownError(error, client.redactor) }] };
         }
-        // The same last check as the gateway: a result that still holds a piece of the token is withheld whole. A
+        // The same last checks as the gateway: an answer that no longer fits its fixed form after redaction (a value
+        // shared a piece with the token), or a result that still holds a piece of the token, is withheld whole. A
         // withheld batch never reads as if nothing happened: its rows may have been carried out.
+        if (result.structuredContent !== undefined && !fitsOutputForm(tool, result.structuredContent)) return withheldResult();
         if (!leaksSecret(result, client.redactor)) return result;
         return tool.batch ? withheldBatchResult() : withheldResult();
       },
