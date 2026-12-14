@@ -297,8 +297,9 @@ describe('outputSchema', () => {
     const sized = billy({
       invoicePage: page => ({ invoices: page === 1 ? [invoice('i1', 'c1', '2026-12-01', 100), invoice('i2', 'c1', '2026-12-01', 100)] : [invoice('i3', 'c1', '2026-12-01', 100)], meta: { paging: { page, pageSize: 2, total: 3 } } }),
     });
+    // Read over two pages: every one is counted, but the list may have changed between them, so it is not complete.
     const all = (await sized.gw.callTool('key_figures', {})).structuredContent as { complete: boolean; invoicesNow: { unpaidCount: number } };
-    expect(all.complete).toBe(true);
+    expect(all.complete).toBe(false);
     expect(all.invoicesNow.unpaidCount).toBe(3);
     // A document put in front while the list is read: the one pushed onto page 2 is counted once, and it is not complete.
     const moved = billy({
@@ -398,6 +399,18 @@ describe('summaries (pure)', () => {
       const bill = [{ ...BILLS[0], currencyId }];
       const due = billsDue(bill, { today: '2026-12-14', fromDate: '2026-12-14', toDate: '2026-12-20', baseCurrency: 'DKK', complete: true, limit: 10 });
       expect(due.result.complete).toBe(false);
+    }
+  });
+
+  it('a document without a state is not known, never left out as nothing owed', () => {
+    for (const state of [null, undefined, '']) {
+      const rows = [invoice('s1', 'c1', '2026-12-01', 100, { state }), invoice('s2', 'c2', '2026-12-01', 50)];
+      const figures = invoicesNow(rows, { today: '2026-12-14', baseCurrency: 'DKK', complete: true });
+      expect(figures.complete, String(state)).toBe(false);
+      expect(figures.invoicesNow.unpaidGross).toBeNull();
+      expect(overdueByCustomer(rows, { today: '2026-12-14', baseCurrency: 'DKK', complete: true, limit: 10 }).result.complete).toBe(false);
+      const bill = [{ ...BILLS[0], state }];
+      expect(billsDue(bill, { today: '2026-12-14', fromDate: '2026-12-14', toDate: '2026-12-20', baseCurrency: 'DKK', complete: true, limit: 10 }).result.complete).toBe(false);
     }
   });
 

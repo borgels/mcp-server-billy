@@ -1253,7 +1253,7 @@ export const SUMMARY_PAGES = 20;
 /**
  * Every page of an approved, unpaid list (`/invoices` or `/bills` with `state=approved&isPaid=false`, the filters the
  * documentation names), at most SUMMARY_PAGES pages, each record checked and shaped to its row fields. `complete` is
- * false when the pages ran out before the list did; the records read so far are still returned.
+ * true only when the whole list came on one page; the records read so far are always returned.
  */
 export async function readOpen(
   client: UpstreamClient,
@@ -1262,26 +1262,18 @@ export async function readOpen(
 ): Promise<{ records: Json[]; complete: boolean }> {
   const fields = kind === 'invoices' ? INVOICE_ROW : BILL_ROW;
   const records: Json[] = [];
-  // The list can change while it is read: a document that shows up twice is counted once, and then (as when the total
-  // or page count changes between pages, or a document has no id to tell it by) the answer says complete: false.
+  // The list can change while it is read, and Billy's API gives no snapshot to read it from: a document can move from
+  // one page to another between two requests. So an answer read over more than one page is never complete (its sums
+  // are still given, as read), and a document that shows up twice is counted once.
   const seen = new Set<string>();
-  let shifted = false;
-  let withoutId = false;
-  let first: { total: number | null; pageCount: number | null } | undefined;
-  const done = (complete: boolean, pagesRead: number) => ({
-    records,
-    complete: complete && !shifted && !(withoutId && pagesRead > 1),
-  });
+  const done = (complete: boolean, pagesRead: number) => ({ records, complete: complete && pagesRead === 1 });
   for (let page = 1; page <= SUMMARY_PAGES; page += 1) {
     const body = await get(client, `/${kind}`, { ...query, state: 'approved', isPaid: false, page, pageSize: SUMMARY_PAGE_SIZE });
     const rows = list(body, kind).map(record => pick(record, fields));
     for (const row of rows) {
       const id = typeof row.id === 'string' || typeof row.id === 'number' ? String(row.id) : null;
-      if (id === null) withoutId = true;
-      else if (seen.has(id)) {
-        shifted = true;
-        continue;
-      } else seen.add(id);
+      if (id !== null && seen.has(id)) continue;
+      if (id !== null) seen.add(id);
       records.push(row);
     }
     const meta = paging(body);
@@ -1292,8 +1284,6 @@ export async function readOpen(
     // The page count as given, or worked out from the total and the page size Billy says it used.
     const pageCount =
       typeof meta?.pageCount === 'number' ? meta.pageCount : total !== null && pageSize !== null ? Math.ceil(total / pageSize) : null;
-    first ??= { total, pageCount };
-    if (first.total !== total || first.pageCount !== pageCount) shifted = true;
     // An empty page ends the list, unless the page count says more pages follow: then the sums may be short.
     if (rows.length === 0) return done((pageCount === null || page >= pageCount) && (total === null || records.length >= total), page);
     // Without a page count, a full page may have more after it: read on, and stop only on a page shorter than the

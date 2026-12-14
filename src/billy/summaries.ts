@@ -63,11 +63,14 @@ export function endOfWeek(date: string): string {
 /**
  * What is left to pay on an approved, unpaid document in the base currency, in hundredths: Billy's `balance` when the
  * document is in the base currency; undefined when it is in another currency (or the base currency is not known), as
- * it is never converted here; 0 when nothing is left (paid, overpaid or a credit); null when Billy gives no balance, so
- * the answer says complete: false instead of reading it as nothing owed.
+ * it is never converted here; 0 when nothing is left (paid, overpaid or a credit) or Billy gives another state than
+ * approved; null when Billy gives no balance, currency or state, so the answer says complete: false instead of reading
+ * it as nothing owed.
  */
 export function owedCents(record: Json, baseCurrency: string | null): number | null | undefined {
-  if (record.state !== 'approved' || record.isPaid === true) return 0;
+  if (record.isPaid === true) return 0;
+  // Only a state Billy gives decides that a document is left out: without one, it may be open.
+  if (typeof record.state === 'string' && record.state !== '' && record.state !== 'approved') return 0;
   // No balance on an approved, unpaid document: what is left is not known, which is not the same as nothing left.
   // The currency first: a document in another currency is counted in notInBaseCurrency, balance or not.
   const known = typeof record.balance === 'number' && Number.isFinite(record.balance);
@@ -76,7 +79,7 @@ export function owedCents(record: Json, baseCurrency: string | null): number | n
   // A document without a currency may or may not be in the base currency: not known, never left out as foreign.
   if (!isCurrency(record.currencyId)) return null;
   if (record.currencyId !== baseCurrency) return undefined;
-  if (!known) return null;
+  if (!known || record.state !== 'approved') return null;
   const cents = toCents(record.balance as number);
   return cents > 0 ? cents : 0;
 }

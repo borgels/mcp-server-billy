@@ -26,7 +26,7 @@ export const overdueByCustomerOutput = {
     complete: {
       type: 'boolean',
       description:
-        'False when the sums may be short: there were more unpaid invoices than the server reads in one call (the sums then cover only those read), an unpaid invoice had no balance, currency or due date (it is then not counted), or had no customer (each such invoice is then its own customer).',
+        'False when the sums may be short: there were more unpaid invoices than Billy gives on one page, 1000 (the sums then cover those read over up to 20 pages, and the list may have changed between them), an unpaid invoice had no state, balance, currency or due date (it is then not counted), or had no customer (each such invoice is then its own customer).',
     },
     notInBaseCurrency: {
       ...count,
@@ -99,7 +99,7 @@ export const keyFiguresOutput = {
     complete: {
       type: 'boolean',
       description:
-        'False when the figures may be short or unknown: there were more unpaid invoices than the server reads in one call (the figures then cover only those read), an unpaid invoice had no balance, currency or due date, or the base currency is not known.',
+        'False when the figures may be short or unknown: there were more unpaid invoices than Billy gives on one page, 1000 (the figures then cover those read over up to 20 pages, and the list may have changed between them), an unpaid invoice had no state, balance, currency or due date, or the base currency is not known.',
     },
     notInBaseCurrency: {
       ...count,
@@ -133,7 +133,7 @@ export const billsDueOutput = {
     complete: {
       type: 'boolean',
       description:
-        'False when the sums may be short: there were more unpaid bills in the span than the server reads in one call (the sums then cover only those read), an unpaid bill had no balance, currency or due date (it is then not counted), or had no supplier (each such bill is then its own supplier).',
+        'False when the sums may be short: there were more unpaid bills than Billy gives on one page, 1000 (the sums then cover those read over up to 20 pages, and the list may have changed between them), an unpaid bill had no state, balance, currency or due date (it is then not counted), or had no supplier (each such bill is then its own supplier).',
     },
     notInBaseCurrency: {
       ...count,

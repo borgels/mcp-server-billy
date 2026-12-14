@@ -23,8 +23,10 @@ not tried against a live company.
 - Amounts are Billy's `balance` (after part payments and credit notes) in the
   company's base currency, rounded to two decimals; a document in another
   currency is never converted, but counted in `notInBaseCurrency`. At most 20
-  pages of 1000 are read; past that `complete` is false. `complete` is also
-  false when a document has no balance, currency or due date (it is never read
+  pages of 1000 are read, and `complete` is true only when the whole list came
+  on one page: Billy's API gives no snapshot, so a list read over several pages
+  may have changed between them (a document seen twice is counted once). `complete` is also
+  false when a document has no state, balance, currency or due date (it is never read
   as nothing owed), when a document has no customer or supplier (each is then
   counted on its own, never merged), or when the base currency is unknown and
   documents were left out. Every open document is read and filtered by date
@@ -41,9 +43,7 @@ not tried against a live company.
   in that form (the text holds the same JSON). An answer that no longer fits
   its form after redaction (a value shared a piece with the key) is withheld
   whole, on both. Without a page count, the page size and total Billy gives
-  decide whether more pages follow. A document that shows up on two pages
-  (the list changed while it was read) is counted once, and the answer, as
-  when the total changes between pages, says `complete: false`.
+  decide whether more pages follow.
 
 ## 0.6.0
 

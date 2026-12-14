@@ -443,7 +443,7 @@ const BASE_TOOLS: ToolDefinition[] = [
   defineTool({
     name: 'billy_overdue_by_customer',
     title: 'Who owes us money (Billy)',
-    description: `Who owes us money: the approved invoices that are overdue (due before today in Denmark) and not paid, summed per customer and sorted by what is left to pay, largest first. Per customer: the customer's number and name, what is left to pay in the base currency (Billy's balance, after part payments and credit notes), the number of overdue invoices, the oldest due date and how many days overdue it is today. Also the overdue amount by age (1-30, 31-60, 61-90, over 90 days). Totals cover all customers; limit (default ${OVERDUE_DEFAULT_LIMIT}, at most ${OVERDUE_MAX_LIMIT}) caps the list. An invoice in another currency is counted in notInBaseCurrency and left out of the sums; complete is false when there were more than ${SUMMARY_PAGES * SUMMARY_PAGE_SIZE} unpaid invoices. Only sums per customer; no invoice lines, texts or addresses.`,
+    description: `Who owes us money: the approved invoices that are overdue (due before today in Denmark) and not paid, summed per customer and sorted by what is left to pay, largest first. Per customer: the customer's number and name, what is left to pay in the base currency (Billy's balance, after part payments and credit notes), the number of overdue invoices, the oldest due date and how many days overdue it is today. Also the overdue amount by age (1-30, 31-60, 61-90, over 90 days). Totals cover all customers; limit (default ${OVERDUE_DEFAULT_LIMIT}, at most ${OVERDUE_MAX_LIMIT}) caps the list. An invoice in another currency is counted in notInBaseCurrency and left out of the sums; complete is false when there were more than ${SUMMARY_PAGE_SIZE} unpaid invoices. Only sums per customer; no invoice lines, texts or addresses.`,
     inputShape: {
       limit: z
         .number()
@@ -467,7 +467,7 @@ const BASE_TOOLS: ToolDefinition[] = [
   defineTool({
     name: 'billy_key_figures',
     title: 'Key figures (Billy)',
-    description: `The invoices as they are now: what customers owe in all (the approved invoices with something left to pay, including VAT, in the base currency) and how many, and how much of it is overdue (due before today in Denmark). Billy's API has no report of turnover or result, so those are not given: use list_postings for the books. An invoice in another currency is counted in notInBaseCurrency and left out of the sums; complete is false when there were more than ${SUMMARY_PAGES * SUMMARY_PAGE_SIZE} unpaid invoices. Only sums.`,
+    description: `The invoices as they are now: what customers owe in all (the approved invoices with something left to pay, including VAT, in the base currency) and how many, and how much of it is overdue (due before today in Denmark). Billy's API has no report of turnover or result, so those are not given: use list_postings for the books. An invoice in another currency is counted in notInBaseCurrency and left out of the sums; complete is false when there were more than ${SUMMARY_PAGE_SIZE} unpaid invoices. Only sums.`,
     inputShape: {},
     annotations: READ_TOOL_ANNOTATIONS,
     returnsUpstreamContent: false,
