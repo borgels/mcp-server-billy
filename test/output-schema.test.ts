@@ -73,7 +73,7 @@ const CONTACTS: Record<string, { id: string; name: string; contactNo: string | n
   s2: { id: 's2', name: 'Strøm A/S', contactNo: 'L-8' },
 };
 
-function billy(options: { pageCount?: number; invoices?: unknown[] } = {}) {
+function billy(options: { pageCount?: number | null; invoices?: unknown[] } = {}) {
   const calls: { path: string; query: URLSearchParams }[] = [];
   const fetchImpl = vi.fn(async (input: string | URL | Request) => {
     const url = new URL(String(input));
@@ -81,8 +81,9 @@ function billy(options: { pageCount?: number; invoices?: unknown[] } = {}) {
     calls.push({ path, query: url.searchParams });
     if (path === '/organization') return Response.json({ organization: { id: 'o1', name: 'Eksempel ApS', baseCurrencyId: 'DKK' } });
     if (path === '/invoices') {
-      const pageCount = options.pageCount ?? 1;
-      return Response.json({ invoices: options.invoices ?? INVOICES, meta: { paging: { page: Number(url.searchParams.get('page')), pageCount, pageSize: 1000, total: 7 } } });
+      const pageCount = options.pageCount === undefined ? 1 : options.pageCount;
+      const paging = pageCount === null ? {} : { page: Number(url.searchParams.get('page')), pageCount, pageSize: 1000, total: 7 };
+      return Response.json({ invoices: options.invoices ?? INVOICES, meta: { paging } });
     }
     if (path === '/bills') return Response.json({ bills: BILLS, meta: { paging: { page: 1, pageCount: 1, pageSize: 1000, total: 3 } } });
     const contact = /^\/contacts\/(.+)$/.exec(path)?.[1];
@@ -145,6 +146,19 @@ describe('outputSchema', () => {
     expect((data.totals as Record<string, unknown>).customerCount).toBe(2);
     // Only the listed customer is looked up.
     expect(calls.filter(call => call.path.startsWith('/contacts/')).map(call => call.path)).toEqual(['/contacts/c2']);
+  });
+
+  it('reads on past a full page when Billy gives no page count, and stops on a short one', async () => {
+    const { gw, calls } = billy({ pageCount: null });
+    const result = await gw.callTool('key_figures', {});
+    const data = result.structuredContent as { complete: boolean };
+    expect(data.complete).toBe(true);
+    expect(calls.filter(call => call.path === '/invoices')).toHaveLength(1);
+    const full = Array.from({ length: 1000 }, (_, i) => invoice(`f${i}`, 'c1', '2026-12-01', 1));
+    const more = billy({ pageCount: null, invoices: full });
+    const figures = (await more.gw.callTool('key_figures', {})).structuredContent as { complete: boolean };
+    expect(figures.complete).toBe(false);
+    expect(more.calls.filter(call => call.path === '/invoices')).toHaveLength(20);
   });
 
   it('says complete: false when the pages run out before the list does', async () => {
@@ -217,6 +231,21 @@ describe('summaries (pure)', () => {
     const figures = invoicesNow(INVOICES, { today: '2026-12-14', baseCurrency: null, complete: true });
     expect(figures.invoicesNow).toEqual({ unpaidGross: 0, unpaidCount: 0, overdueGross: 0, overdueCount: 0 });
     expect(figures.notInBaseCurrency).toBe(5);
+  });
+
+  it('says complete: false when the base currency is unknown and something was left out', () => {
+    expect(invoicesNow(INVOICES, { today: '2026-12-14', baseCurrency: null, complete: true }).complete).toBe(false);
+    expect(invoicesNow([], { today: '2026-12-14', baseCurrency: null, complete: true }).complete).toBe(true);
+  });
+
+  it('never reads a missing balance as nothing owed: complete is false', () => {
+    const noBalance = [invoice('n1', 'c1', '2026-12-01', 100, { balance: null }), invoice('n2', 'c2', '2026-12-01', 50)];
+    const figures = invoicesNow(noBalance, { today: '2026-12-14', baseCurrency: 'DKK', complete: true });
+    expect(figures.complete).toBe(false);
+    expect(figures.invoicesNow.unpaidCount).toBe(1);
+    const { result } = overdueByCustomer(noBalance, { today: '2026-12-14', baseCurrency: 'DKK', complete: true, limit: 10 });
+    expect(result.complete).toBe(false);
+    expect(result.totals.invoiceCount).toBe(1);
   });
 
   it('does not count a draft, a voided or a paid invoice', () => {

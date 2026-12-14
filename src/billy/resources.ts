@@ -1267,8 +1267,9 @@ export async function readOpen(
     const rows = list(body, kind).map(record => pick(record, fields));
     records.push(...rows);
     const meta = paging(body);
-    const pageCount = typeof meta?.pageCount === 'number' ? meta.pageCount : page;
-    if (rows.length === 0 || page >= pageCount) return { records, complete: true };
+    // Without a page count, a full page may have more after it: read on, and stop only on a short (or empty) page.
+    const last = typeof meta?.pageCount === 'number' ? page >= meta.pageCount : rows.length < SUMMARY_PAGE_SIZE;
+    if (rows.length === 0 || last) return { records, complete: true };
   }
   return { records, complete: false };
 }

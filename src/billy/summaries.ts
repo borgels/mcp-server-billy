@@ -63,16 +63,26 @@ export function endOfWeek(date: string): string {
 /**
  * What is left to pay on an approved, unpaid document in the base currency, in hundredths: Billy's `balance` when the
  * document is in the base currency; undefined when it is in another currency (or the base currency is not known), as
- * it is never converted here; 0 when nothing is left (paid, overpaid or a credit).
+ * it is never converted here; 0 when nothing is left (paid, overpaid or a credit); null when Billy gives no balance, so
+ * the answer says complete: false instead of reading it as nothing owed.
  */
-export function owedCents(record: Json, baseCurrency: string | null): number | undefined {
+export function owedCents(record: Json, baseCurrency: string | null): number | null | undefined {
   if (record.state !== 'approved' || record.isPaid === true) return 0;
-  const balance = typeof record.balance === 'number' && Number.isFinite(record.balance) ? record.balance : 0;
+  // No balance on an approved, unpaid document: what is left is not known, which is not the same as nothing left.
+  if (typeof record.balance !== 'number' || !Number.isFinite(record.balance)) return null;
+  const balance = record.balance;
   if (balance <= 0) return 0;
   if (baseCurrency === null || record.currencyId !== baseCurrency) return undefined;
   const cents = toCents(balance);
   return cents > 0 ? cents : 0;
 }
+
+/**
+ * Whether the sums cover everything: every page was read, every document read had a balance, and the base currency is
+ * known whenever there was something to sum (without it nothing can be summed).
+ */
+const isComplete = (options: { complete: boolean; baseCurrency: string | null }, unknownBalance: number, notInBase: number): boolean =>
+  options.complete && unknownBalance === 0 && (options.baseCurrency !== null || notInBase === 0);
 
 /** An ordinary invoice: a credit note is not something a customer owes. */
 const isInvoice = (record: Json): boolean => record.type === undefined || record.type === null || record.type === 'invoice';
@@ -119,9 +129,14 @@ export function overdueByCustomer(
   const groups = new Map<string, Group>();
   const ages = OVERDUE_AGE_BRACKETS.map(() => ({ cents: 0, count: 0 }));
   let notInBaseCurrency = 0;
+  let unknownBalance = 0;
   for (const invoice of invoices) {
     if (!isInvoice(invoice) || !isIsoDate(invoice.dueDate) || invoice.dueDate >= options.today) continue;
     const cents = owedCents(invoice, options.baseCurrency);
+    if (cents === null) {
+      unknownBalance += 1;
+      continue;
+    }
     if (cents === undefined) {
       notInBaseCurrency += 1;
       continue;
@@ -148,7 +163,7 @@ export function overdueByCustomer(
     result: {
       currency: options.baseCurrency,
       asOf: options.today,
-      complete: options.complete,
+      complete: isComplete(options, unknownBalance, notInBaseCurrency),
       notInBaseCurrency,
       totals: {
         overdueRemainder: fromCents(sorted.reduce((sum, group) => sum + group.cents, 0)),
@@ -204,9 +219,14 @@ export function invoicesNow(
   let overdue = 0;
   let overdueCount = 0;
   let notInBaseCurrency = 0;
+  let unknownBalance = 0;
   for (const invoice of invoices) {
     if (!isInvoice(invoice)) continue;
     const cents = owedCents(invoice, options.baseCurrency);
+    if (cents === null) {
+      unknownBalance += 1;
+      continue;
+    }
     if (cents === undefined) {
       notInBaseCurrency += 1;
       continue;
@@ -222,7 +242,7 @@ export function invoicesNow(
   return {
     currency: options.baseCurrency,
     asOf: options.today,
-    complete: options.complete,
+    complete: isComplete(options, unknownBalance, notInBaseCurrency),
     notInBaseCurrency,
     invoicesNow: { unpaidGross: fromCents(unpaid), unpaidCount, overdueGross: fromCents(overdue), overdueCount },
   };
@@ -267,9 +287,14 @@ export function billsDue(
   const rows: { contactId: string | null; contactName: string | null; cents: number; dueDate: string; id: string }[] = [];
   const suppliers = new Set<string>();
   let notInBaseCurrency = 0;
+  let unknownBalance = 0;
   for (const bill of bills) {
     if (bill.type === 'creditNote' || !isIsoDate(bill.dueDate) || bill.dueDate < options.fromDate || bill.dueDate > options.toDate) continue;
     const cents = owedCents(bill, options.baseCurrency);
+    if (cents === null) {
+      unknownBalance += 1;
+      continue;
+    }
     if (cents === undefined) {
       notInBaseCurrency += 1;
       continue;
@@ -293,7 +318,7 @@ export function billsDue(
       asOf: options.today,
       fromDate: options.fromDate,
       toDate: options.toDate,
-      complete: options.complete,
+      complete: isComplete(options, unknownBalance, notInBaseCurrency),
       notInBaseCurrency,
       totals: { remainder: fromCents(rows.reduce((sum, row) => sum + row.cents, 0)), billCount: rows.length, supplierCount: suppliers.size },
       byDay: byDay.map(day => ({ date: day.date, remainder: fromCents(day.cents), billCount: day.count })),

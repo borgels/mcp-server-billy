@@ -23,8 +23,10 @@ not tried against a live company.
 - Amounts are Billy's `balance` (after part payments and credit notes) in the
   company's base currency, rounded to two decimals; a document in another
   currency is never converted, but counted in `notInBaseCurrency`. At most 20
-  pages of 1000 are read; past that `complete` is false. Nothing is kept
-  between calls.
+  pages of 1000 are read; past that `complete` is false. `complete` is also
+  false when a document has no balance (it is never read as nothing owed), or
+  when the base currency is unknown and documents were left out; without a
+  page count, reading goes on past a full page. Nothing is kept between calls.
 - Catalog and gateway tools: `outputSchema` on these three tools; the answer
   is `structuredContent` in that form.
 
