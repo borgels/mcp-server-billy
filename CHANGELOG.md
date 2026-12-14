@@ -41,7 +41,9 @@ not tried against a live company.
   in that form (the text holds the same JSON). An answer that no longer fits
   its form after redaction (a value shared a piece with the key) is withheld
   whole, on both. Without a page count, the page size and total Billy gives
-  decide whether more pages follow.
+  decide whether more pages follow. A document that shows up on two pages
+  (the list changed while it was read) is counted once, and the answer, as
+  when the total changes between pages, says `complete: false`.
 
 ## 0.6.0
 

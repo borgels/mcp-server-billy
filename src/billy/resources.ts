@@ -1262,27 +1262,47 @@ export async function readOpen(
 ): Promise<{ records: Json[]; complete: boolean }> {
   const fields = kind === 'invoices' ? INVOICE_ROW : BILL_ROW;
   const records: Json[] = [];
+  // The list can change while it is read: a document that shows up twice is counted once, and then (as when the total
+  // or page count changes between pages, or a document has no id to tell it by) the answer says complete: false.
+  const seen = new Set<string>();
+  let shifted = false;
+  let withoutId = false;
+  let first: { total: number | null; pageCount: number | null } | undefined;
+  const done = (complete: boolean, pagesRead: number) => ({
+    records,
+    complete: complete && !shifted && !(withoutId && pagesRead > 1),
+  });
   for (let page = 1; page <= SUMMARY_PAGES; page += 1) {
     const body = await get(client, `/${kind}`, { ...query, state: 'approved', isPaid: false, page, pageSize: SUMMARY_PAGE_SIZE });
     const rows = list(body, kind).map(record => pick(record, fields));
-    records.push(...rows);
+    for (const row of rows) {
+      const id = typeof row.id === 'string' || typeof row.id === 'number' ? String(row.id) : null;
+      if (id === null) withoutId = true;
+      else if (seen.has(id)) {
+        shifted = true;
+        continue;
+      } else seen.add(id);
+      records.push(row);
+    }
     const meta = paging(body);
     // An answer for another page than the one asked for: what was read cannot be trusted to cover the list.
-    if (typeof meta?.page === 'number' && meta.page !== page) return { records, complete: false };
+    if (typeof meta?.page === 'number' && meta.page !== page) return done(false, page);
     const pageSize = typeof meta?.pageSize === 'number' && meta.pageSize > 0 ? meta.pageSize : null;
     const total = typeof meta?.total === 'number' && meta.total >= 0 ? meta.total : null;
     // The page count as given, or worked out from the total and the page size Billy says it used.
     const pageCount =
       typeof meta?.pageCount === 'number' ? meta.pageCount : total !== null && pageSize !== null ? Math.ceil(total / pageSize) : null;
+    first ??= { total, pageCount };
+    if (first.total !== total || first.pageCount !== pageCount) shifted = true;
     // An empty page ends the list, unless the page count says more pages follow: then the sums may be short.
-    if (rows.length === 0) return { records, complete: (pageCount === null || page >= pageCount) && (total === null || records.length >= total) };
+    if (rows.length === 0) return done((pageCount === null || page >= pageCount) && (total === null || records.length >= total), page);
     // Without a page count, a full page may have more after it: read on, and stop only on a page shorter than the
     // page size Billy says it used (or the one asked for).
     const last = pageCount !== null ? page >= pageCount : rows.length < (pageSize ?? SUMMARY_PAGE_SIZE);
     // On the last page, a total larger than what was read means some were not read.
-    if (last) return { records, complete: total === null || records.length >= total };
+    if (last) return done(total === null || records.length >= total, page);
   }
-  return { records, complete: false };
+  return done(false, SUMMARY_PAGES);
 }
 
 /** The organization's base currency (`baseCurrencyId`), or null when Billy does not give an ISO 4217 code. */

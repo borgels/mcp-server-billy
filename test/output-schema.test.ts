@@ -300,6 +300,16 @@ describe('outputSchema', () => {
     const all = (await sized.gw.callTool('key_figures', {})).structuredContent as { complete: boolean; invoicesNow: { unpaidCount: number } };
     expect(all.complete).toBe(true);
     expect(all.invoicesNow.unpaidCount).toBe(3);
+    // A document put in front while the list is read: the one pushed onto page 2 is counted once, and it is not complete.
+    const moved = billy({
+      invoicePage: page => ({
+        invoices: page === 1 ? [invoice('a', 'c1', '2026-12-01', 100), invoice('b', 'c1', '2026-12-01', 100)] : [invoice('b', 'c1', '2026-12-01', 100), invoice('c', 'c1', '2026-12-01', 100)],
+        meta: { paging: { page, pageSize: 2, total: page === 1 ? 3 : 4 } },
+      }),
+    });
+    const shifted = (await moved.gw.callTool('key_figures', {})).structuredContent as { complete: boolean; invoicesNow: { unpaidCount: number } };
+    expect(shifted.complete).toBe(false);
+    expect(shifted.invoicesNow.unpaidCount).toBe(3);
     const done = billy({ invoicePage: page => ({ invoices: page === 1 ? rows : [], meta: { paging: { page, pageCount: 1, pageSize: 1000, total: 1 } } }) });
     expect(((await done.gw.callTool('key_figures', {})).structuredContent as Record<string, unknown>).complete).toBe(true);
   });
