@@ -48,6 +48,8 @@ import {
   MAX_SCAN_RECORDS,
   registerPayment,
   sendInvoiceEmail,
+  SUMMARY_PAGE_SIZE,
+  SUMMARY_PAGES,
   updateContact,
   updateInvoiceDraft,
   updateProduct,
@@ -63,6 +65,19 @@ import {
   MAX_AMOUNT,
   RECORD_ID_PATTERN,
 } from '../billy/values.js';
+import { billsDueOutput, keyFiguresOutput, overdueByCustomerOutput } from '../billy/output-schemas.js';
+import {
+  BILLS_DEFAULT_LIMIT,
+  BILLS_MAX_DAYS,
+  BILLS_MAX_LIMIT,
+  billsDueAnswer,
+  billsSpan,
+  keyFiguresAnswer,
+  OVERDUE_DEFAULT_LIMIT,
+  OVERDUE_MAX_LIMIT,
+  overdueByCustomerAnswer,
+  todayInDenmark,
+} from '../billy/summaries.js';
 
 type ToolAnnotations = typeof READ_TOOL_ANNOTATIONS | typeof WRITE_TOOL_ANNOTATIONS | typeof DELETE_DRAFT_ANNOTATIONS;
 
@@ -168,6 +183,12 @@ export interface ToolDefinition<S extends z.ZodRawShape = z.ZodRawShape> {
    * one outcome per row. Published as `batch` in the gateway catalog.
    */
   batch?: BatchSpec;
+  /**
+   * The fixed form of the answer (MCP outputSchema), as JSON Schema with an object root, on the tools whose answer the
+   * server composes itself (src/billy/output-schemas.ts). Published in the gateway catalog; the handler's answer is the
+   * gateway's `structuredContent` in this form.
+   */
+  outputSchema?: { readonly [key: string]: unknown };
   /** Cross-field checks the schema shape cannot express. Returns a refusal or undefined. */
   check?: (input: Record<string, unknown>) => string | undefined;
   /**
@@ -418,6 +439,77 @@ const BASE_TOOLS: ToolDefinition[] = [
     summary: 'Fetched bill.',
     upstream: [{ access: 'read', method: 'GET', path: '/bills/{billId}' }],
     handler: async (client, input) => getBill(client, input),
+  }),
+  defineTool({
+    name: 'billy_overdue_by_customer',
+    title: 'Who owes us money (Billy)',
+    description: `Who owes us money: the approved invoices that are overdue (due before today in Denmark) and not paid, summed per customer and sorted by what is left to pay, largest first. Per customer: the customer's number and name, what is left to pay in the base currency (Billy's balance, after part payments and credit notes), the number of overdue invoices, the oldest due date and how many days overdue it is today. Also the overdue amount by age (1-30, 31-60, 61-90, over 90 days). Totals cover all customers; limit (default ${OVERDUE_DEFAULT_LIMIT}, at most ${OVERDUE_MAX_LIMIT}) caps the list. An invoice in another currency is counted in notInBaseCurrency and left out of the sums; complete is false when there were more than ${SUMMARY_PAGES * SUMMARY_PAGE_SIZE} unpaid invoices. Only sums per customer; no invoice lines, texts or addresses.`,
+    inputShape: {
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(OVERDUE_MAX_LIMIT)
+        .optional()
+        .describe(`The most customers to list, largest overdue amount first (default ${OVERDUE_DEFAULT_LIMIT}). The totals cover all customers.`),
+    },
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Summed the overdue invoices per customer.',
+    upstream: [
+      { access: 'read', method: 'GET', path: '/invoices' },
+      { access: 'read', method: 'GET', path: '/organization' },
+      { access: 'read', method: 'GET', path: '/contacts/{contactId}' },
+    ],
+    outputSchema: overdueByCustomerOutput,
+    handler: async (client, input) => overdueByCustomerAnswer(client, input),
+  }),
+  defineTool({
+    name: 'billy_key_figures',
+    title: 'Key figures (Billy)',
+    description: `The invoices as they are now: what customers owe in all (the approved invoices with something left to pay, including VAT, in the base currency) and how many, and how much of it is overdue (due before today in Denmark). Billy's API has no report of turnover or result, so those are not given: use list_postings for the books. An invoice in another currency is counted in notInBaseCurrency and left out of the sums; complete is false when there were more than ${SUMMARY_PAGES * SUMMARY_PAGE_SIZE} unpaid invoices. Only sums.`,
+    inputShape: {},
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: false,
+    summary: 'Summed the unpaid and overdue invoices.',
+    upstream: [
+      { access: 'read', method: 'GET', path: '/invoices' },
+      { access: 'read', method: 'GET', path: '/organization' },
+    ],
+    outputSchema: keyFiguresOutput,
+    handler: async client => keyFiguresAnswer(client),
+  }),
+  defineTool({
+    name: 'billy_bills_due',
+    title: 'Bills falling due (Billy)',
+    description: `Which bills fall due: the approved, unpaid bills from suppliers whose due date is from fromDate (default today in Denmark) to toDate (default the Sunday that ends that week, at most ${BILLS_MAX_DAYS} days), with what is left to pay in the base currency (Billy's balance). Per day: the sum and the number of bills, for every day in the span. The largest bills (limit, default ${BILLS_DEFAULT_LIMIT}, at most ${BILLS_MAX_LIMIT}) with the supplier's number and name, the amount and the due date. Totals cover all bills in the span. A bill in another currency is counted in notInBaseCurrency and left out of the sums. Only sums and the supplier per bill; no lines, texts or bank details.`,
+    inputShape: {
+      fromDate: dateSchema.optional().describe('The first due date to count, YYYY-MM-DD (default today in Denmark).'),
+      toDate: dateSchema
+        .optional()
+        .describe(`The last due date to count, YYYY-MM-DD (default the Sunday that ends fromDate's week). At most ${BILLS_MAX_DAYS} days from fromDate, both counted.`),
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(BILLS_MAX_LIMIT)
+        .optional()
+        .describe(`The most bills to list, largest first (default ${BILLS_DEFAULT_LIMIT}). The totals and the days cover all bills.`),
+    },
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Summed the bills falling due.',
+    upstream: [
+      { access: 'read', method: 'GET', path: '/bills' },
+      { access: 'read', method: 'GET', path: '/organization' },
+      { access: 'read', method: 'GET', path: '/contacts/{contactId}' },
+    ],
+    outputSchema: billsDueOutput,
+    check: input => {
+      const span = billsSpan(input as { fromDate?: string; toDate?: string }, todayInDenmark());
+      return typeof span === 'string' ? span : undefined;
+    },
+    handler: async (client, input) => billsDueAnswer(client, input),
   }),
   defineTool({
     name: 'billy_list_accounts',

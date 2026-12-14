@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.7.0
+
+Overviews in a fixed answer form (MCP `outputSchema`), in the same form as the
+matching tools of the other accounting servers, so a host can draw the same
+card from each. Against answers shaped as Billy's API documentation shows them;
+not tried against a live company.
+
+- New read tool `overdue_by_customer`: who owes us money. The approved, unpaid
+  invoices due before today in Denmark, summed per customer (the customer's
+  number and name, what is left to pay, the number of invoices, the oldest due
+  date and days overdue), largest first, at most `limit` (default 10, at most
+  50); totals for all customers, and the amount by age (1-30, 31-60, 61-90,
+  over 90 days).
+- New read tool `key_figures`: `invoicesNow` (unpaid and overdue in all,
+  including VAT, with counts). Billy's API has no report of turnover or result,
+  so no figures for a period are given.
+- New read tool `bills_due`: the approved, unpaid bills due from `fromDate`
+  (default today) to `toDate` (default the Sunday that ends the week, at most
+  31 days), per day for every day in the span, and the largest with the
+  supplier's number and name.
+- Amounts are Billy's `balance` (after part payments and credit notes) in the
+  company's base currency, rounded to two decimals; a document in another
+  currency is never converted, but counted in `notInBaseCurrency`. At most 20
+  pages of 1000 are read; past that `complete` is false. Nothing is kept
+  between calls.
+- Catalog and gateway tools: `outputSchema` on these three tools; the answer
+  is `structuredContent` in that form.
+
 ## 0.6.0
 
 Changes in batch (#25), with `src/batch.ts` from the server template: one call

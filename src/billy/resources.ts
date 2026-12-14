@@ -1240,3 +1240,62 @@ export async function listTaxRates(client: UpstreamClient, input: { includeInact
     complete,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Reads for the summaries (src/billy/summaries.ts): open invoices and bills, the contacts named in them, the base
+// currency. Nothing is kept between calls.
+
+/** Records read per page for the summaries (Billy's largest page). */
+export const SUMMARY_PAGE_SIZE = MAX_PAGE_SIZE;
+/** The most pages a summary reads in one call; past it the answer says complete: false. */
+export const SUMMARY_PAGES = 20;
+
+/**
+ * Every page of an approved, unpaid list (`/invoices` or `/bills` with `state=approved&isPaid=false`, the filters the
+ * documentation names), at most SUMMARY_PAGES pages, each record checked and shaped to its row fields. `complete` is
+ * false when the pages ran out before the list did; the records read so far are still returned.
+ */
+export async function readOpen(
+  client: UpstreamClient,
+  kind: 'invoices' | 'bills',
+  query: Record<string, QueryValue> = {},
+): Promise<{ records: Json[]; complete: boolean }> {
+  const fields = kind === 'invoices' ? INVOICE_ROW : BILL_ROW;
+  const records: Json[] = [];
+  for (let page = 1; page <= SUMMARY_PAGES; page += 1) {
+    const body = await get(client, `/${kind}`, { ...query, state: 'approved', isPaid: false, page, pageSize: SUMMARY_PAGE_SIZE });
+    const rows = list(body, kind).map(record => pick(record, fields));
+    records.push(...rows);
+    const meta = paging(body);
+    const pageCount = typeof meta?.pageCount === 'number' ? meta.pageCount : page;
+    if (rows.length === 0 || page >= pageCount) return { records, complete: true };
+  }
+  return { records, complete: false };
+}
+
+/** The organization's base currency (`baseCurrencyId`), or null when Billy does not give an ISO 4217 code. */
+export async function baseCurrencyOf(client: UpstreamClient): Promise<string | null> {
+  const organization = pick(single(await get(client, '/organization'), 'organization'), ['baseCurrencyId']);
+  return isCurrency(organization.baseCurrencyId) ? organization.baseCurrencyId : null;
+}
+
+/**
+ * The number and name of each contact (GET /contacts/:id), at most four requests at a time. Only `contactNo` and
+ * `name` leave here.
+ */
+export async function contactNames(
+  client: UpstreamClient,
+  ids: readonly string[],
+): Promise<Map<string, { contactNo: string | null; name: string | null }>> {
+  const out = new Map<string, { contactNo: string | null; name: string | null }>();
+  const queue = [...new Set(ids)];
+  const text = (value: unknown) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
+  const worker = async () => {
+    for (let id = queue.shift(); id !== undefined; id = queue.shift()) {
+      const contact = pick(single(await get(client, idPath('contacts', id, 'contactId')), 'contact', id), ['contactNo', 'name']);
+      out.set(id, { contactNo: text(contact.contactNo), name: text(contact.name) });
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, queue.length) }, worker));
+  return out;
+}

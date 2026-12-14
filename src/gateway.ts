@@ -103,6 +103,13 @@ export interface GatewayToolDefinition {
   riskLevel: GatewayRiskLevel;
   enabledByDefault: boolean;
   inputSchema: GatewayJsonObject;
+  /**
+   * The fixed form of the tool's answer (MCP outputSchema), as JSON Schema with an object root, on the tools whose
+   * answer the server composes itself (overdue_by_customer, key_figures, bills_due). A successful call returns its data
+   * as `structuredContent` in this form, so a host can list the form and check each answer against it. Absent on the
+   * tools that pass Billy's own records on.
+   */
+  outputSchema?: GatewayJsonObject;
   /** Present on a batch tool only (see GatewayBatch). */
   batch?: GatewayBatch;
 }
@@ -144,6 +151,8 @@ export interface GatewayToolCatalogEntry {
   readonly riskLevel: GatewayRiskLevel;
   readonly enabledByDefault: boolean;
   readonly inputSchema: { readonly [key: string]: GatewayReadonlyJsonValue };
+  /** The fixed form of the tool's answer, when it has one (see GatewayToolDefinition.outputSchema). */
+  readonly outputSchema?: { readonly [key: string]: GatewayReadonlyJsonValue };
   /** Present on a batch tool only (see GatewayBatch). */
   readonly batch?: GatewayBatch;
   readonly upstream: readonly GatewayUpstreamOperation[];
@@ -215,6 +224,7 @@ function toGatewayDefinition(tool: ToolDefinition): GatewayToolDefinition {
     riskLevel: tool.riskLevel ?? (tool.annotations.readOnlyHint ? 'read' : tool.annotations.destructiveHint ? 'destructive' : 'write'),
     enabledByDefault: tool.annotations.readOnlyHint,
     inputSchema: toGatewayJsonSchema(tool),
+    ...(tool.outputSchema ? { outputSchema: structuredClone(tool.outputSchema) as GatewayJsonObject } : {}),
     ...(tool.batch ? { batch: gatewayBatch(tool) } : {}),
   };
 }
