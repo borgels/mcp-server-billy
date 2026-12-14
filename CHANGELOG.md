@@ -24,10 +24,14 @@ not tried against a live company.
   company's base currency, rounded to two decimals; a document in another
   currency is never converted, but counted in `notInBaseCurrency`. At most 20
   pages of 1000 are read; past that `complete` is false. `complete` is also
-  false when a document has no balance or no due date (it is never read as
-  nothing owed), or when the base currency is unknown and documents were left
-  out; without a page count, reading goes on past a full page. Nothing is kept
-  between calls.
+  false when a document has no balance, currency or due date (it is never read
+  as nothing owed), when a document has no customer or supplier (each is then
+  counted on its own, never merged), or when the base currency is unknown and
+  documents were left out. Every open document is read and filtered by date
+  here, so one without a due date is not hidden by a filter at Billy. Without a
+  page count, reading goes on past a full page; an empty page before the page
+  count ends, or an answer for another page, gives `complete: false`. Nothing
+  is kept between calls.
 - A figure that is not known is never 0: in `key_figures` it is `null`
   (unpaid when an open invoice has no balance, overdue also when one has no
   due date), and without a base currency `overdue_by_customer` and

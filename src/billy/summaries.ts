@@ -9,7 +9,7 @@
  */
 import type { UpstreamClient } from './client.js';
 import { baseCurrencyOf, contactNames, readOpen } from './resources.js';
-import { isIsoDate } from './values.js';
+import { isCurrency, isIsoDate } from './values.js';
 
 /** The most customers overdue_by_customer lists. */
 export const OVERDUE_MAX_LIMIT = 50;
@@ -72,7 +72,10 @@ export function owedCents(record: Json, baseCurrency: string | null): number | n
   // The currency first: a document in another currency is counted in notInBaseCurrency, balance or not.
   const known = typeof record.balance === 'number' && Number.isFinite(record.balance);
   if (known && (record.balance as number) <= 0) return 0;
-  if (baseCurrency === null || record.currencyId !== baseCurrency) return undefined;
+  if (baseCurrency === null) return undefined;
+  // A document without a currency may or may not be in the base currency: not known, never left out as foreign.
+  if (!isCurrency(record.currencyId)) return null;
+  if (record.currencyId !== baseCurrency) return undefined;
   if (!known) return null;
   const cents = toCents(record.balance as number);
   return cents > 0 ? cents : 0;
@@ -149,7 +152,10 @@ export function overdueByCustomer(
     }
     if (cents === 0) continue;
     const contactId = contactOf(invoice);
-    const key = contactId ?? '';
+    // Invoices without a customer are never taken to be the same customer: each is its own row, and the count of
+    // customers is not certain, so the answer says complete: false.
+    if (contactId === null) unknownBalance += 1;
+    const key = contactId ?? `\u0000${groups.size}`;
     const group = groups.get(key) ?? { contactId, cents: 0, count: 0, oldest: null };
     group.cents += cents;
     group.count += 1;
@@ -203,8 +209,9 @@ function refuseWithoutBaseCurrency(result: { currency: string | null; notInBaseC
 /** overdue_by_customer: reads the open invoices and the base currency, then the listed customers' number and name. */
 export async function overdueByCustomerAnswer(client: UpstreamClient, input: { limit?: number }): Promise<OverdueByCustomer> {
   const today = todayInDenmark();
-  // Only those due before today: maxDueDate is the documented filter ("dueDate less than or equal to").
-  const { records, complete } = await readOpen(client, 'invoices', { maxDueDate: addDays(today, -1) });
+  // Every open invoice, not only those Billy finds due before today: a date filter would hide an invoice without a due
+  // date, which must make the answer say complete: false. Filtered here.
+  const { records, complete } = await readOpen(client, 'invoices');
   const baseCurrency = await baseCurrencyOf(client);
   const { result, contactIds } = overdueByCustomer(records, { today, baseCurrency, complete, limit: input.limit ?? OVERDUE_DEFAULT_LIMIT });
   refuseWithoutBaseCurrency(result);
@@ -347,7 +354,9 @@ export function billsDue(
     day.cents += cents;
     day.count += 1;
     const contactId = contactOf(bill);
-    suppliers.add(contactId ?? '');
+    // Bills without a supplier are never taken to be the same supplier; the count is then not certain.
+    if (contactId === null) unknownBalance += 1;
+    suppliers.add(contactId ?? `\u0000${rows.length}`);
     const contactName = typeof bill.contactName === 'string' && bill.contactName.trim() !== '' ? bill.contactName.trim() : null;
     rows.push({ contactId, contactName, cents, dueDate: bill.dueDate, id: String(bill.id) });
   }
@@ -378,7 +387,9 @@ export async function billsDueAnswer(
   const today = todayInDenmark();
   const span = billsSpan(input, today);
   if (typeof span === 'string') throw new Error(span);
-  const { records, complete } = await readOpen(client, 'bills', { minDueDate: span.fromDate, maxDueDate: span.toDate });
+  // Every open bill, filtered here: a date filter at Billy would hide a bill without a due date, which must make the
+  // answer say complete: false.
+  const { records, complete } = await readOpen(client, 'bills');
   const baseCurrency = await baseCurrencyOf(client);
   const { result, contactIds, contactNamesOnBills } = billsDue(records, {
     today,

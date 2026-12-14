@@ -26,7 +26,7 @@ export const overdueByCustomerOutput = {
     complete: {
       type: 'boolean',
       description:
-        'False when the sums may be short: there were more unpaid invoices than the server reads in one call (the sums then cover only those read), or an unpaid invoice had no balance or no due date (it is then not counted).',
+        'False when the sums may be short: there were more unpaid invoices than the server reads in one call (the sums then cover only those read), an unpaid invoice had no balance, currency or due date (it is then not counted), or had no customer (each such invoice is then its own customer).',
     },
     notInBaseCurrency: {
       ...count,
@@ -99,7 +99,7 @@ export const keyFiguresOutput = {
     complete: {
       type: 'boolean',
       description:
-        'False when the figures may be short or unknown: there were more unpaid invoices than the server reads in one call (the figures then cover only those read), an unpaid invoice had no balance or no due date, or the base currency is not known.',
+        'False when the figures may be short or unknown: there were more unpaid invoices than the server reads in one call (the figures then cover only those read), an unpaid invoice had no balance, currency or due date, or the base currency is not known.',
     },
     notInBaseCurrency: {
       ...count,
@@ -108,7 +108,7 @@ export const keyFiguresOutput = {
     invoicesNow: {
       type: 'object',
       description:
-        'The approved invoices with something left to pay, including VAT; overdue are those due before today. A figure that is not known is null, never 0: unpaid when an unpaid invoice has no balance or the base currency is not known; overdue also when an unpaid invoice has no due date.',
+        'The approved invoices with something left to pay, including VAT; overdue are those due before today. A figure that is not known is null, never 0: unpaid when an unpaid invoice has no balance or no currency, or the base currency is not known; overdue also when an unpaid invoice has no due date.',
       properties: {
         unpaidGross: { type: ['number', 'null'] },
         unpaidCount: { type: ['integer', 'null'] },
@@ -133,7 +133,7 @@ export const billsDueOutput = {
     complete: {
       type: 'boolean',
       description:
-        'False when the sums may be short: there were more unpaid bills in the span than the server reads in one call (the sums then cover only those read), or an unpaid bill had no balance or no due date (it is then not counted).',
+        'False when the sums may be short: there were more unpaid bills in the span than the server reads in one call (the sums then cover only those read), an unpaid bill had no balance, currency or due date (it is then not counted), or had no supplier (each such bill is then its own supplier).',
     },
     notInBaseCurrency: {
       ...count,

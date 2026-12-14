@@ -76,7 +76,16 @@ const CONTACTS: Record<string, { id: string; name: string; contactNo: string | n
   s2: { id: 's2', name: 'Strøm A/S', contactNo: 'L-8' },
 };
 
-function billy(options: { pageCount?: number | null; invoices?: unknown[]; baseCurrencyId?: string | null } = {}) {
+function billy(
+  options: {
+    pageCount?: number | null;
+    invoices?: unknown[];
+    baseCurrencyId?: string | null;
+    bills?: unknown[];
+    /** The whole answer to GET /invoices for a page, when the test needs a different one per page. */
+    invoicePage?: (page: number) => unknown;
+  } = {},
+) {
   const calls: { path: string; query: URLSearchParams }[] = [];
   const fetchImpl = vi.fn(async (input: string | URL | Request) => {
     const url = new URL(String(input));
@@ -86,12 +95,13 @@ function billy(options: { pageCount?: number | null; invoices?: unknown[]; baseC
       const baseCurrencyId = options.baseCurrencyId === undefined ? 'DKK' : options.baseCurrencyId;
       return Response.json({ organization: { id: 'o1', name: 'Eksempel ApS', baseCurrencyId } });
     }
+    if (path === '/invoices' && options.invoicePage) return Response.json(options.invoicePage(Number(url.searchParams.get('page'))));
     if (path === '/invoices') {
       const pageCount = options.pageCount === undefined ? 1 : options.pageCount;
       const paging = pageCount === null ? {} : { page: Number(url.searchParams.get('page')), pageCount, pageSize: 1000, total: 7 };
       return Response.json({ invoices: options.invoices ?? INVOICES, meta: { paging } });
     }
-    if (path === '/bills') return Response.json({ bills: BILLS, meta: { paging: { page: 1, pageCount: 1, pageSize: 1000, total: 3 } } });
+    if (path === '/bills') return Response.json({ bills: options.bills ?? BILLS, meta: { paging: { page: 1, pageCount: 1, pageSize: 1000, total: 3 } } });
     const contact = /^\/contacts\/(.+)$/.exec(path)?.[1];
     if (contact && CONTACTS[contact]) return Response.json({ contact: CONTACTS[contact] });
     return Response.json({ errorMessage: 'not found' }, { status: 404 });
@@ -140,7 +150,9 @@ describe('outputSchema', () => {
     const list = calls.find(call => call.path === '/invoices')!;
     expect(list.query.get('state')).toBe('approved');
     expect(list.query.get('isPaid')).toBe('false');
-    expect(list.query.get('maxDueDate')).toBe('2026-12-13');
+    // Every open invoice is read and filtered here: a date filter at Billy would hide one without a due date.
+    expect(list.query.get('maxDueDate')).toBeNull();
+    expect(list.query.get('minDueDate')).toBeNull();
     expect(list.query.get('pageSize')).toBe('1000');
   });
 
@@ -205,8 +217,8 @@ describe('outputSchema', () => {
       { supplierNumber: 'L-7', name: 'Papir & Co', remainder: 800, dueDate: '2026-12-15' },
     ]);
     const list = calls.find(call => call.path === '/bills')!;
-    expect(list.query.get('minDueDate')).toBe('2026-12-14');
-    expect(list.query.get('maxDueDate')).toBe('2026-12-20');
+    expect(list.query.get('minDueDate')).toBeNull();
+    expect(list.query.get('maxDueDate')).toBeNull();
   });
 
   it('bills_due refuses a span that is too long or backwards, before anything is sent', async () => {
@@ -256,6 +268,30 @@ describe('outputSchema', () => {
     const none = (await empty.gw.callTool('overdue_by_customer', {})).structuredContent as Record<string, unknown>;
     expect(none.complete).toBe(true);
     expect(none.totals).toEqual({ overdueRemainder: 0, invoiceCount: 0, customerCount: 0 });
+  });
+
+  it('a document without a due date makes the answer incomplete, also through the gateway', async () => {
+    const undated = billy({ invoices: [...INVOICES, invoice('u1', 'c1', '2026-12-01', 100, { dueDate: null })] });
+    const overdue = (await undated.gw.callTool('overdue_by_customer', {})).structuredContent as Record<string, unknown>;
+    expect(overdue.complete).toBe(false);
+    expect((overdue.totals as Record<string, unknown>).overdueRemainder).toBe(6250.75);
+    const bills = billy({ bills: [...BILLS, { ...BILLS[0], id: 'b9', dueDate: null }] });
+    const due = (await bills.gw.callTool('bills_due', {})).structuredContent as Record<string, unknown>;
+    expect(fits('bills_due', due)).toBe(true);
+    expect(due.complete).toBe(false);
+  });
+
+  it('an empty page before the page count ends, or an answer for another page, is not complete', async () => {
+    const rows = [invoice('i1', 'c1', '2026-12-01', 100)];
+    const gap = billy({
+      invoicePage: page => ({ invoices: page === 1 ? rows : [], meta: { paging: { page, pageCount: 3, pageSize: 1000, total: 2 } } }),
+    });
+    const figures = (await gap.gw.callTool('key_figures', {})).structuredContent as Record<string, unknown>;
+    expect(figures.complete).toBe(false);
+    const other = billy({ invoicePage: () => ({ invoices: rows, meta: { paging: { page: 2, pageCount: 2, pageSize: 1000, total: 2 } } }) });
+    expect(((await other.gw.callTool('key_figures', {})).structuredContent as Record<string, unknown>).complete).toBe(false);
+    const done = billy({ invoicePage: page => ({ invoices: page === 1 ? rows : [], meta: { paging: { page, pageCount: 1, pageSize: 1000, total: 1 } } }) });
+    expect(((await done.gw.callTool('key_figures', {})).structuredContent as Record<string, unknown>).complete).toBe(true);
   });
 
   it('fits the form when there is nothing at all', async () => {
@@ -308,6 +344,37 @@ describe('summaries (pure)', () => {
     const eur = [invoice('e1', 'c1', '2026-12-01', 100, { balance: null, currencyId: 'EUR' })];
     expect(invoicesNow(eur, { today: '2026-12-14', baseCurrency: 'DKK', complete: true }).notInBaseCurrency).toBe(1);
     expect(overdueByCustomer(eur, { today: '2026-12-14', baseCurrency: 'DKK', complete: true, limit: 10 }).result.notInBaseCurrency).toBe(1);
+  });
+
+  it('a document without a currency is not known, never left out as foreign', () => {
+    for (const currencyId of [null, undefined, '']) {
+      const unknown = [invoice('x1', 'c1', '2026-12-01', 100, { currencyId }), invoice('x2', 'c2', '2026-12-01', 50)];
+      const figures = invoicesNow(unknown, { today: '2026-12-14', baseCurrency: 'DKK', complete: true });
+      expect(figures.complete, String(currencyId)).toBe(false);
+      expect(figures.notInBaseCurrency).toBe(0);
+      expect(figures.invoicesNow).toEqual({ unpaidGross: null, unpaidCount: null, overdueGross: null, overdueCount: null });
+      const { result } = overdueByCustomer(unknown, { today: '2026-12-14', baseCurrency: 'DKK', complete: true, limit: 10 });
+      expect(result.complete).toBe(false);
+      expect(result.notInBaseCurrency).toBe(0);
+      const bill = [{ ...BILLS[0], currencyId }];
+      const due = billsDue(bill, { today: '2026-12-14', fromDate: '2026-12-14', toDate: '2026-12-20', baseCurrency: 'DKK', complete: true, limit: 10 });
+      expect(due.result.complete).toBe(false);
+    }
+  });
+
+  it('never takes documents without a contact to be the same customer or supplier', () => {
+    const loose = [invoice('l1', '', '2026-12-01', 100, { contactId: null }), invoice('l2', '', '2026-12-02', 50, { contactId: null })];
+    const { result } = overdueByCustomer(loose, { today: '2026-12-14', baseCurrency: 'DKK', complete: true, limit: 10 });
+    expect(result.totals.customerCount).toBe(2);
+    expect(result.customers).toHaveLength(2);
+    expect(result.complete).toBe(false);
+    const bills = [
+      { ...BILLS[0], contactId: null },
+      { ...BILLS[1], contactId: null },
+    ];
+    const due = billsDue(bills, { today: '2026-12-14', fromDate: '2026-12-14', toDate: '2026-12-20', baseCurrency: 'DKK', complete: true, limit: 10 });
+    expect(due.result.totals.supplierCount).toBe(2);
+    expect(due.result.complete).toBe(false);
   });
 
   it('says complete: false when an open document has no due date', () => {

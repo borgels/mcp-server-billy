@@ -1267,9 +1267,14 @@ export async function readOpen(
     const rows = list(body, kind).map(record => pick(record, fields));
     records.push(...rows);
     const meta = paging(body);
-    // Without a page count, a full page may have more after it: read on, and stop only on a short (or empty) page.
-    const last = typeof meta?.pageCount === 'number' ? page >= meta.pageCount : rows.length < SUMMARY_PAGE_SIZE;
-    if (rows.length === 0 || last) return { records, complete: true };
+    // An answer for another page than the one asked for: what was read cannot be trusted to cover the list.
+    if (typeof meta?.page === 'number' && meta.page !== page) return { records, complete: false };
+    const pageCount = typeof meta?.pageCount === 'number' ? meta.pageCount : null;
+    // An empty page ends the list, unless the page count says more pages follow: then the sums may be short.
+    if (rows.length === 0) return { records, complete: pageCount === null || page >= pageCount };
+    // Without a page count, a full page may have more after it: read on, and stop only on a short page.
+    const last = pageCount !== null ? page >= pageCount : rows.length < SUMMARY_PAGE_SIZE;
+    if (last) return { records, complete: true };
   }
   return { records, complete: false };
 }
