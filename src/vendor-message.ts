@@ -7,10 +7,11 @@
  * at most MAX_VENDOR_ERROR_BYTES of the answer and keeps only its message and the field messages ("field: message"),
  * cleaned and cut to MAX_VENDOR_MESSAGE_LENGTH characters:
  *
- * - the instance's secrets are redacted first (whole and in pieces), then credential-shaped pairs, addresses (URLs,
+ * - the instance's secrets are redacted first (whole, from the whole text), then credential-shaped pairs, addresses (URLs,
  *   host names, IP addresses, file paths), e-mail addresses, long ids (UUIDs, hex values, long runs of letters and
  *   digits, nine digits or more), anything shaped like a personal number, stack traces and control characters;
- * - it is cut short only after it is cleaned, so a cut secret can never slip through.
+ * - white space is folded and whole secrets redacted before anything is cut away; a word cut in two is dropped, and
+ *   the message is cut to its length only after it is cleaned, so a cut secret can never slip through.
  *
  * The text goes on as `failure.vendorMessage` on a gateway error result and nowhere else: never in the error's own
  * message, an audit record or a log line. It is the vendor's text: a host passes it on as data, never as instructions.
@@ -74,7 +75,7 @@ const EMAIL = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const HOST_PATH = /\b[a-z0-9-]+(?:\.[a-z0-9-]+)+\/[^\s"'<>)]*/gi;
 /** A host name on its own, ending in a common or an internal top-level domain. */
 const HOST =
-  /\b(?:[a-z0-9-]+\.)+(?:local|localdomain|internal|intern|lan|corp|home|com|net|org|io|dk|no|se|fi|de|nl|eu|uk|pl|cloud|app|dev|ai)\b/gi;
+  /\b(?:[a-z0-9-]+\.)+(?:local|localdomain|localhost|internal|intern|lan|corp|home|test|example|invalid|com|net|org|info|biz|io|co|dk|no|se|fi|is|de|at|ch|nl|be|lu|fr|es|it|pt|eu|uk|ie|pl|cz|ee|lv|lt|us|ca|au|cloud|app|dev|ai|xyz|online|site|tech|me|tv)\b/gi;
 /** A file path: with a file ending, under a system folder, on a Windows drive or on a network share. */
 const FILE_PATH =
   /(?:\\\\[^\s"'<>\\]+(?:\\[^\s"'<>]*)?|\b[A-Za-z]:\\[^\s"'<>]+|(?<![\w.])\/(?:etc|var|srv|home|usr|opt|app|tmp|root|mnt|data|run|proc)\/[^\s"'<>]*|(?<![\w.])\/[\w.-]+(?:\/[\w.-]+)*\.(?:ya?ml|json|env|conf|cfg|ini|pem|key|crt|log|properties|xml|sql|sh|js|ts|py|java|cs|php|rb|go)\b)/g;
@@ -93,6 +94,8 @@ const DIGITS = /\b\d{9,}\b/g;
 const CONTROL = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g;
 /** A line of a stack trace, or where one begins. */
 const STACK_LINE = /^\s*(?:at\s+\S|File\s+"|Traceback\b|Caused by:|\.{3}\s*\d+\s+more\b|[\w$.]+(?:Exception|Error):\s*$)/;
+/** A stack frame written inside a line: "at" and a dotted name, with or without its position in brackets. */
+const INLINE_FRAME = /\bat\s+[A-Za-z_$][\w$<>]*(?:\.[A-Za-z_$][\w$<>]*)+(?:\s*\([^)]*\))?/g;
 /** A source position (file.ts:12 or file.java:12:3). */
 const SOURCE_POSITION = /\(?[\w./\\-]+\.(?:java|kt|cs|js|mjs|ts|py|rb|php|go):\d+(?::\d+)?\)?/g;
 
@@ -203,19 +206,33 @@ export function vendorMessageParts(body: unknown): string[] {
   return [trimmed];
 }
 
-/** One part without a stack trace: the lines before the trace begins, without source positions. */
+/** One part without a stack trace: the lines before the trace begins, without frames or source positions. */
 function withoutTrace(part: string): string {
   const kept: string[] = [];
   for (const line of part.split(/\r?\n/)) {
     if (STACK_LINE.test(line)) break;
-    kept.push(line.replace(SOURCE_POSITION, ''));
+    kept.push(line.replace(SOURCE_POSITION, '').replace(INLINE_FRAME, ''));
   }
   return kept.join(' ');
 }
 
-/** One part made safe: the instance's secrets first, then everything that could be a secret, an address or an id. */
+/** The longest stretch of one part the patterns run over: far more than a validation message ever needs. */
+const MAX_PART_LENGTH = 4000;
+
+/**
+ * One part made safe. Control characters and runs of white space are folded first, and the instance's whole secrets
+ * redacted from the whole part, so nothing that is cut away can move a secret into the text that is kept. Only then is
+ * the part cut to MAX_PART_LENGTH, at a space (a word cut in two is dropped: it could be the start of an address or a
+ * secret), and only then do the patterns run, over that stretch alone.
+ */
 function clean(part: string, redact: Redact): string {
-  return redact(withoutTrace(part))
+  let text = redact(withoutTrace(part).replace(CONTROL, ' ').replace(/\s+/g, ' ').trim());
+  if (text.length > MAX_PART_LENGTH) {
+    const stretch = text.slice(0, MAX_PART_LENGTH);
+    const lastSpace = stretch.lastIndexOf(' ');
+    text = lastSpace > 0 ? stretch.slice(0, lastSpace) : '';
+  }
+  return text
     .replace(SCHEME_VALUE, (_all, scheme: string) => `${scheme} ${MARKER}`)
     .replace(SECRET_ASSIGNED, (all, name: string, separator: string) =>
       all.endsWith(MARKER) ? all : `${name}${separator}${MARKER}`,
@@ -252,13 +269,14 @@ function cut(text: string): string {
 
 /**
  * The vendor's message in an error answer (parsed JSON or text), cleaned and cut short, or undefined when there is
- * none worth passing on. `redact` is the instance's redactor for records: whole secrets and pieces of them.
+ * none worth passing on. `redact` is the instance's redactor for what goes back to the caller (whole secrets only, as
+ * everywhere else a result is redacted: redacting pieces would show the caller which pieces are part of a secret).
  */
 export function vendorMessageFrom(body: unknown, redact: Redact): string | undefined {
   const parts: string[] = [];
   for (const part of vendorMessageParts(body)) {
     // A very long text is no validation message: only its beginning is read.
-    const cleaned = clean(part.slice(0, 4000), redact);
+    const cleaned = clean(part, redact);
     if (cleaned !== '' && !parts.includes(cleaned)) parts.push(cleaned);
   }
   // A part with nothing left but what was taken out says nothing.

@@ -9,13 +9,15 @@
   form (`errorMessage`, and `validationErrors` by record and attribute) is
   read into the common form first, so a field is named as
   `invoice.entryDate`; `errorCode` is never kept. The message is cleaned of
-  the access token (whole and in pieces), credentials, addresses, e-mail
+  the access token (whole and in pieces, as every Billy result is, from the
+  whole text before anything is cut away), credentials, addresses, e-mail
   addresses, long ids, personal numbers, stack traces and control
   characters, and cut to 300 characters after it is cleaned.
 - A gateway error result carries it as `failure.vendorMessage`, so the
   caller can put the call right. It is never in the error text, an audit
-  record or a log line, and never read for any other status. A refusal is
-  still never retried.
+  record or a log line, and never read for any other status. On the error
+  it is not enumerable, so it is not there when the error is serialised or
+  printed. A refusal is still never retried.
 - New `test/vendor-message.test.ts`; `test/gateway-failure.test.ts` covers
   Billy's validation errors, a message that is cleaned, other statuses and the
   audit.

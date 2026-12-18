@@ -232,6 +232,25 @@ describe('the vendor message on a refusal', () => {
     expect(calls).toBe(1);
   });
 
+  it('is not part of the error when it is serialised or printed', () => {
+    const error = new BillyHttpError({ status: 422, url: `${BASE}/invoices`, vendorMessage: 'name is required' });
+    expect(error.vendorMessage).toBe('name is required');
+    expect(JSON.stringify(error)).not.toContain('name is required');
+    expect(Object.keys(error)).not.toContain('vendorMessage');
+    expect(new BillyHttpError({ status: 409, url: `${BASE}/invoices`, vendorMessage: 'x' }).vendorMessage).toBeUndefined();
+  });
+
+  it('redacts pieces of the token as every Billy result does, and keeps the rest of the message', async () => {
+    const accessToken = 'live-Key-7Hq2Zp9Wm4Xc'; // gitleaks:allow (a test value, not a key)
+    const fetchImpl = (async () =>
+      new Response(JSON.stringify({ errorMessage: `name ${accessToken.slice(0, 8)} is taken` }), {
+        status: 422,
+        headers: { 'content-type': 'application/json' },
+      })) as typeof fetch;
+    const result = await gatewayWith(fetchImpl, accessToken).callTool(TOOL, INPUT);
+    expect(result.failure?.vendorMessage).toBe('name ‹redacted› is taken');
+  });
+
   it('never reaches an audit record', async () => {
     const records: unknown[] = [];
     const fetchImpl = (async () =>

@@ -41,7 +41,8 @@ describe('vendorMessageFrom', () => {
       {
         message: [
           `key ${SECRET}`,
-          'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJlX3Rlc3Q',
+          // A token in the form of a JSON Web Token, built here so no scanner takes the test for a leak.
+          `Authorization: Bearer ${['eyJ' + 'hbGciOiJub25lIn0', 'eyJ' + 'zdWIiOiJ0ZXN0In0', 'dGVzdHNpZ25hdHVyZQ'].join('.')}`,
           'password=hunter2',
           'Pwd=letmein',
           'postgres://admin:pw@db.internal:5432/main',
@@ -95,6 +96,21 @@ describe('vendorMessageFrom', () => {
       vendorMessageFrom('Value is invalid\n   at Object.parse (/app/src/parse.ts:10:3)\n   at next (x.js:1:1)', redact),
     ).toBe('Value is invalid');
     expect(vendorMessageFrom('Bad\u202evalue\u0000 here', redact)).toBe('Bad value here');
+  });
+
+  it('folds white space and redacts whole secrets before anything is cut away', () => {
+    const spaced = vendorMessageFrom(`Bad${' '.repeat(3995)}${SECRET}`, redact) ?? '';
+    expect(spaced).toBe('Bad ‹redacted›');
+    expect(vendorMessageFrom(`Bad${' '.repeat(3992)}jane@example.com`, redact)).toBe('Bad ‹redacted›');
+    // A word cut in two at the end of the stretch that is read is dropped, never passed on in part.
+    const cut = vendorMessageFrom(`${'x '.repeat(1999)}jane@example.com`, redact) ?? '';
+    expect(cut).not.toContain('jane');
+    expect(cut).not.toContain('@');
+  });
+
+  it('drops a stack frame written inside a line, and keeps amounts after "at"', () => {
+    expect(vendorMessageFrom('Bad value at com.vendor.internal.Foo.bar(Foo.java:12)', redact)).toBe('Bad value');
+    expect(vendorMessageFrom('Price must be at 1.5 or more', redact)).toBe('Price must be at 1.5 or more');
   });
 
   it('is cut short after it is cleaned', () => {

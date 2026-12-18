@@ -203,9 +203,10 @@ export class BillyHttpError extends Error {
   readonly requestId?: string;
   /**
    * For HTTP 400 and 422 only: the vendor's message and field names, already cleaned (src/vendor-message.ts). Never
-   * part of the message, so it never reaches an audit record or a log line; failureMetadata passes it on.
+   * part of the message, and not enumerable, so it never reaches an audit record or a log line, also not when the
+   * error itself is serialised or printed; failureMetadata passes it on.
    */
-  readonly vendorMessage?: string;
+  declare readonly vendorMessage?: string;
 
   constructor(input: { status: number; url: string; retryAfter?: string; requestId?: string; vendorMessage?: string }) {
     super(httpErrorMessage(input.status, input.retryAfter));
@@ -216,7 +217,9 @@ export class BillyHttpError extends Error {
     this.retryAfter = retryMs === undefined ? undefined : String(Math.ceil(retryMs / 1000));
     this.requestId = vendorRequestId(input.requestId);
     const vendorMessage = vendorMessageInForm(input.vendorMessage, input.status);
-    if (vendorMessage !== undefined) this.vendorMessage = vendorMessage;
+    if (vendorMessage !== undefined) {
+      Object.defineProperty(this, 'vendorMessage', { value: vendorMessage, enumerable: false, writable: false });
+    }
   }
 }
 

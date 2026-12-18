@@ -913,6 +913,7 @@ export const FIXED_CORPUS: readonly string[] = [
   "validationErrors",
   "validationMessages",
   "vatPeriod",
+  "vendorMessage",
   "violations",
   "voided",
   "voucherNo",
