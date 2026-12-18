@@ -17,7 +17,7 @@ afterEach(() => {
   process.env = { ...originalEnv };
 });
 
-type Call = { method: string; url: URL; path: string; headers: Headers; body: unknown; redirect?: RequestRedirect };
+type Call = { method: string; url: URL; path: string; headers: Headers; body: unknown; redirect?: string };
 type Route = unknown | ((call: Call) => Response | unknown);
 
 const PDF = Buffer.from('%PDF-1.7\nmade-up order\n%%EOF');
