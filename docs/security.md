@@ -36,6 +36,11 @@ redaction and the same last leak check to its results and errors.
   code, a redirect's `Location`, a type or field name from the vendor, or
   the message of an error thrown while reading a response. A failure kept
   inside an otherwise returned result is the status or a fixed text as well.
+  One exception, outside the error text: for HTTP 400 and 422 only (Billy
+  refused the call, so nothing was done), a gateway error result carries
+  Billy's message and field names, cleaned and cut to 300 characters, as
+  `failure.vendorMessage` for the caller (`src/vendor-message.ts`); never in
+  an audit record or a log line.
   Errors never quote the key, the configured address or a refused configuration value (a timeout names its limit in milliseconds).
 - **(c) Results go only to the tenant whose key it is.** One gateway
   instance per tenant; every call runs in a scope of its own; nothing about a

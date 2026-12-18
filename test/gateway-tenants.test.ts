@@ -95,7 +95,7 @@ describe('per-instance redaction', () => {
 
     const resultA = texts(await a.callTool('get_contact', { contactId: 'i1' })).join(' ');
     const resultB = texts(await b.callTool('get_contact', { contactId: 'i1' })).join(' ');
-    // The echoing error body is never read into the result; the key is not there in any form.
+    // The echoing error body never reaches the result's text, and its own key is redacted from all of it.
     expect(resultA).not.toContain(KEY_A);
     expect(resultB).not.toContain(KEY_B);
   });
