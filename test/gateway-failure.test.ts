@@ -186,7 +186,7 @@ describe('the vendor message on a refusal', () => {
   });
 
   it('cleans the key, addresses, e-mail addresses, ids and stack traces out of it', async () => {
-    const accessToken = ['live', 'Key', '7Hq2Zp9Wm4Xc'].join('-'); // gitleaks:allow (a test value, not a key)
+    const accessToken = 'fake-key-not-real-0001'; // gitleaks:allow (a test value, not a key)
     const body = {
       errorMessage: `Rejected ${accessToken} from https://api.example.test/v2/invoices?token=abc for jane@example.com, id ${UUID}, cpr 010190-1234, see 10.0.0.12\n    at Handler (/srv/app/handler.js:12:5)`,
     };
@@ -241,7 +241,7 @@ describe('the vendor message on a refusal', () => {
   });
 
   it('redacts pieces of the token as every Billy result does, and keeps the rest of the message', async () => {
-    const accessToken = ['live', 'Key', '7Hq2Zp9Wm4Xc'].join('-'); // gitleaks:allow (a test value, not a key)
+    const accessToken = 'fake-key-not-real-0001'; // gitleaks:allow (a test value, not a key)
     const fetchImpl = (async () =>
       new Response(JSON.stringify({ errorMessage: `name ${accessToken.slice(0, 8)} is taken` }), {
         status: 422,

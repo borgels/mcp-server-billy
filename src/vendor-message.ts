@@ -226,7 +226,8 @@ const MAX_PART_LENGTH = 4000;
  * secret), and only then do the patterns run, over that stretch alone.
  */
 function clean(part: string, redact: Redact): string {
-  let text = redact(withoutTrace(part).replace(CONTROL, ' ').replace(/\s+/g, ' ').trim());
+  // Redacted before the trace is taken out too: taking out a source position must never cut a secret in two.
+  let text = redact(withoutTrace(redact(part)).replace(CONTROL, ' ').replace(/\s+/g, ' ').trim());
   if (text.length > MAX_PART_LENGTH) {
     const stretch = text.slice(0, MAX_PART_LENGTH);
     const lastSpace = stretch.lastIndexOf(' ');
@@ -282,7 +283,8 @@ export function vendorMessageFrom(body: unknown, redact: Redact): string | undef
   // A part with nothing left but what was taken out says nothing.
   const useful = parts.filter(part => part.split(MARKER).join('').replace(/[\s.,:;'"()[\]{}-]/g, '') !== '');
   if (useful.length === 0) return undefined;
-  return cut(useful.slice(0, MAX_MESSAGES + 1).join('. ').replace(/\.\s*\./g, '.'));
+  // Redacted once more after the parts are joined: a secret split between two parts must not come together whole.
+  return cut(redact(useful.slice(0, MAX_MESSAGES + 1).join('. ').replace(/\.\s*\./g, '.')));
 }
 
 /**

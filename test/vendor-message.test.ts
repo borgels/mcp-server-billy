@@ -11,8 +11,8 @@ import {
   withoutCutWord,
 } from '../src/vendor-message.js';
 
-// Built at runtime, so no secret scanner takes the test for a leak.
-const SECRET = ['sk', 'test', 'Hq2Zp9Wm4Xc7'].join('-');
+// A made-up value, plainly not a real secret.
+const SECRET = 'fake-secret-not-real-0001'; // gitleaks:allow (a made-up test value, not a secret)
 const redact = (text: string) => text.split(SECRET).join('‹redacted›');
 
 describe('vendorMessageFrom', () => {
@@ -43,8 +43,8 @@ describe('vendorMessageFrom', () => {
       {
         message: [
           `key ${SECRET}`,
-          // A token in the form of a JSON Web Token, built here so no scanner takes the test for a leak.
-          `Authorization: Bearer ${['eyJ' + 'hbGciOiJub25lIn0', 'eyJ' + 'zdWIiOiJ0ZXN0In0', 'dGVzdHNpZ25hdHVyZQ'].join('.')}`,
+          // A made-up token in the form of a JSON Web Token: {"alg":"none"}, {"sub":"test"} and no real signature.
+          'Authorization: Bearer eyJhbGciOiJub25lIn0.eyJzdWIiOiJ0ZXN0In0.dGVzdHNpZ25hdHVyZQ', // gitleaks:allow (a made-up test token, not a secret)
           'password=hunter2',
           'Pwd=letmein',
           'postgres://admin:pw@db.internal:5432/main',
@@ -113,6 +113,12 @@ describe('vendorMessageFrom', () => {
   it('drops a stack frame written inside a line, and keeps amounts after "at"', () => {
     expect(vendorMessageFrom('Bad value at com.vendor.internal.Foo.bar(Foo.java:12)', redact)).toBe('Bad value');
     expect(vendorMessageFrom('Price must be at 1.5 or more', redact)).toBe('Price must be at 1.5 or more');
+  });
+
+  it('redacts a secret before a source position is taken out, so no part of it is left', () => {
+    const message = vendorMessageFrom(`Upload failed for ${SECRET}.js:3 please retry`, redact) ?? '';
+    expect(message).not.toContain(SECRET.slice(0, 10));
+    expect(message).toContain('Upload failed for ‹redacted›');
   });
 
   it('is cut short after it is cleaned', () => {
