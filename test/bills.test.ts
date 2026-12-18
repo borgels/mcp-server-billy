@@ -332,7 +332,14 @@ describe('catalog and logs', () => {
     );
     expect(results.every(result => (result as { isError?: boolean }).isError === true)).toBe(true);
     expect(records.some(record => record.action === 'error')).toBe(true);
-    expect(JSON.stringify([results, records])).not.toMatch(/secret-name|Private|JVBER|buyer@/);
+    // A 422 gives Billy's message back to the caller alone (failure.vendorMessage, src/vendor-message.ts): it can quote
+    // what the caller itself sent, but never reaches the error text, any other field or an audit record.
+    const failures = results.map(result => (result as { failure?: { httpStatus: number; vendorMessage?: string } }).failure);
+    for (const failure of failures) {
+      expect(failure).toEqual({ httpStatus: 422, vendorMessage: 'Bad secret-name.pdf Private subject. fileName: secret-name.pdf' });
+    }
+    const withoutVendorMessage = results.map(result => ({ ...(result as Record<string, unknown>), failure: undefined }));
+    expect(JSON.stringify([withoutVendorMessage, records])).not.toMatch(/secret-name|Private|JVBER|buyer@/);
   });
 
   it("keeps the file, the e-mail's text and the file name out of the server's own audit records", async () => {

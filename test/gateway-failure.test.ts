@@ -1,5 +1,6 @@
 // Failure metadata on gateway error results: the upstream API's HTTP status and its request id (a UUID or hex id
-// only), for a host that counts failures without reading their text. Never the body, the vendor's code or message.
+// only), for a host that counts failures without reading their text. Never the body or the vendor's code; the vendor's
+// message only for HTTP 400 and 422, cleaned and cut short (src/vendor-message.ts).
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { failureMetadata, BillyHttpError, REQUEST_ID_HEADERS, requestIdFrom, UpstreamRedirectError, vendorRequestId } from '../src/errors.js';
 import { createBillyGateway } from '../src/gateway.js';
@@ -112,7 +113,7 @@ describe('gateway error results', () => {
 
   it('carry the status alone when the request id is not in the form of one', async () => {
     const result = await gatewayAnswering(422, { 'x-request-id': 'Jane Doe <jane@example.com>' }).callTool(TOOL, INPUT);
-    expect(result.failure).toEqual({ httpStatus: 422 });
+    expect(result.failure).toEqual({ httpStatus: 422, vendorMessage: 'Customer Jane Doe not found' });
     expect(JSON.stringify(result)).not.toContain('jane@example.com');
   });
 
@@ -142,5 +143,131 @@ describe('gateway error results', () => {
     const result = await gatewayAnswering(200, { 'x-request-id': UUID }, { contact: { id: 'c1', name: 'A' } }).callTool(TOOL, INPUT);
     expect(result.isError).toBeUndefined();
     expect(result.failure).toBeUndefined();
+  });
+});
+
+describe('the vendor message on a refusal', () => {
+  it("carries Billy's message and field names of a validation error (422)", async () => {
+    const body = {
+      meta: { statusCode: 422, success: false },
+      errorCode: 'VALIDATION_ERROR',
+      errorMessage: 'Validation failed',
+      validationErrors: {
+        invoice: {
+          attributes: {
+            entryDate: { errorCode: 'INVALID_DATE', errorMessage: 'must not be after the due date' },
+            currencyId: { errorCode: 'NOT_FOUND', errorMessage: 'is not a known currency' },
+          },
+        },
+      },
+    };
+    const result = await gatewayAnswering(422, { 'x-request-id': UUID }, body).callTool(TOOL, INPUT);
+    expect(result.isError).toBe(true);
+    expect(result.failure).toEqual({
+      httpStatus: 422,
+      requestId: UUID,
+      vendorMessage:
+        'Validation failed. invoice.entryDate: must not be after the due date. invoice.currencyId: is not a known currency',
+    });
+    // Never in the error text itself, which stays our own, and never Billy's error code.
+    expect(result.content[0]?.text).not.toContain('entryDate');
+    expect(JSON.stringify(result)).not.toContain('VALIDATION_ERROR');
+    expect(JSON.stringify(result)).not.toContain('INVALID_DATE');
+  });
+
+  it('carries a 400 with errorMessage alone, and a field given as text', async () => {
+    const plain = await gatewayAnswering(400, {}, { errorCode: 'BAD_REQUEST', errorMessage: 'contactId is required' }).callTool(
+      TOOL,
+      INPUT,
+    );
+    expect(plain.failure).toEqual({ httpStatus: 400, vendorMessage: 'contactId is required' });
+    const byField = await gatewayAnswering(400, {}, { validationErrors: { name: 'must not be blank' } }).callTool(TOOL, INPUT);
+    expect(byField.failure).toEqual({ httpStatus: 400, vendorMessage: 'name: must not be blank' });
+  });
+
+  it('cleans the key, addresses, e-mail addresses, ids and stack traces out of it', async () => {
+    const accessToken = 'fake-key-not-real-0001'; // gitleaks:allow (a test value, not a key)
+    const body = {
+      errorMessage: `Rejected ${accessToken} from https://api.example.test/v2/invoices?token=abc for jane@example.com, id ${UUID}, cpr 010190-1234, see 10.0.0.12\n    at Handler (/srv/app/handler.js:12:5)`,
+    };
+    const fetchImpl = (async () =>
+      new Response(JSON.stringify(body), { status: 400, headers: { 'content-type': 'application/json' } })) as typeof fetch;
+    const result = await gatewayWith(fetchImpl, accessToken).callTool(TOOL, INPUT);
+    const message = result.failure?.vendorMessage ?? '';
+    expect(message).toMatch(/^Rejected ‹redacted› from ‹redacted› for ‹redacted›, id ‹redacted›, cpr ‹redacted›, see ‹redacted›$/);
+    const serialised = JSON.stringify(result);
+    for (const leak of [accessToken, accessToken.slice(0, 8), 'api.example.test', 'jane@', UUID, '010190', '10.0.0.12', 'handler.js']) {
+      expect(serialised).not.toContain(leak);
+    }
+  });
+
+  it('is cut to 300 characters', async () => {
+    const result = await gatewayAnswering(422, {}, { errorMessage: 'word '.repeat(200) }).callTool(TOOL, INPUT);
+    const message = result.failure?.vendorMessage ?? '';
+    expect([...message].length).toBeLessThanOrEqual(300);
+    expect(message.endsWith('…')).toBe(true);
+  });
+
+  it('is never read for any other status, nor kept from an HTML page', async () => {
+    for (const status of [401, 403, 404, 409, 429, 500]) {
+      const result = await gatewayAnswering(status, {}, { errorMessage: 'Field amount is wrong' }).callTool(TOOL, INPUT);
+      expect(result.failure).toEqual({ httpStatus: status });
+      expect(JSON.stringify(result)).not.toContain('amount');
+    }
+    const fetchImpl = (async () =>
+      new Response('<html><body>Bad request</body></html>', { status: 400, headers: { 'content-type': 'text/html' } })) as typeof fetch;
+    const html = await gatewayWith(fetchImpl).callTool(TOOL, INPUT);
+    expect(html.failure).toEqual({ httpStatus: 400 });
+  });
+
+  it('is not retried: a refused GET is sent once', async () => {
+    let calls = 0;
+    const fetchImpl = (async () => {
+      calls += 1;
+      return new Response(JSON.stringify({ errorMessage: 'bad filter' }), { status: 400, headers: { 'content-type': 'application/json' } });
+    }) as typeof fetch;
+    const gw = createBillyGateway({ accessToken: KEY, baseUrl: BASE, fetchImpl, maxAttempts: 3, retryBaseDelayMs: 0 });
+    const result = await gw.callTool(TOOL, INPUT);
+    expect(result.failure).toEqual({ httpStatus: 400, vendorMessage: 'bad filter' });
+    expect(calls).toBe(1);
+  });
+
+  it('is not part of the error when it is serialised or printed', () => {
+    const error = new BillyHttpError({ status: 422, url: `${BASE}/invoices`, vendorMessage: 'name is required' });
+    expect(error.vendorMessage).toBe('name is required');
+    expect(JSON.stringify(error)).not.toContain('name is required');
+    expect(Object.keys(error)).not.toContain('vendorMessage');
+    expect(new BillyHttpError({ status: 409, url: `${BASE}/invoices`, vendorMessage: 'x' }).vendorMessage).toBeUndefined();
+  });
+
+  it('redacts pieces of the token as every Billy result does, and keeps the rest of the message', async () => {
+    const accessToken = 'fake-key-not-real-0001'; // gitleaks:allow (a test value, not a key)
+    const fetchImpl = (async () =>
+      new Response(JSON.stringify({ errorMessage: `name ${accessToken.slice(0, 8)} is taken` }), {
+        status: 422,
+        headers: { 'content-type': 'application/json' },
+      })) as typeof fetch;
+    const result = await gatewayWith(fetchImpl, accessToken).callTool(TOOL, INPUT);
+    expect(result.failure?.vendorMessage).toBe('name ‹redacted› is taken');
+  });
+
+  it('never reaches an audit record', async () => {
+    const records: unknown[] = [];
+    const fetchImpl = (async () =>
+      new Response(JSON.stringify({ errorMessage: 'Validation failed', validationErrors: { name: 'must not contain Jane Doe' } }), {
+        status: 422,
+        headers: { 'content-type': 'application/json' },
+      })) as typeof fetch;
+    const gw = createBillyGateway({
+      accessToken: KEY,
+      baseUrl: BASE,
+      fetchImpl,
+      retryBudgetMs: 0,
+      policy: { audit: record => void records.push(record) },
+    });
+    const result = await gw.callTool(TOOL, INPUT);
+    expect(result.failure?.vendorMessage).toBe('Validation failed. name: must not contain Jane Doe');
+    expect(records.length).toBeGreaterThan(0);
+    expect(JSON.stringify(records)).not.toContain('Jane Doe');
   });
 });
