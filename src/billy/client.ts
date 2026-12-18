@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer';
 import { ConfigError, readEnvBoolean, readEnvInteger, readEnvString, type Env } from '../config-env.js';
 import { BillyHttpError, describeUrl, parseRetryAfterMs, requestIdFrom, SecretRedactor, UpstreamRedirectError } from '../errors.js';
 import { carriesVendorMessage, MAX_VENDOR_ERROR_BYTES, vendorMessageFrom, withoutCutWord } from '../vendor-message.js';
@@ -88,11 +89,37 @@ class RawBody {
     readonly bytes: Uint8Array,
     readonly contentType: UploadContentType,
     readonly fileName: string,
+    readonly options: UploadOptions = {},
   ) {}
 }
 
 /** The file types an upload may have, by the Content-Type sent. */
 export type UploadContentType = 'application/pdf' | 'image/png' | 'image/jpeg';
+
+/**
+ * Billy's own switches on an upload (https://www.billy.dk/api, "Uploading files"): `createAttachment` sends
+ * `x-create-attachment: true`, so the file lands as an attachment with no owner (the inbox of documents waiting to
+ * become a bill, an invoice or a daybook transaction); `scan` sends `x-should-scan: true`, so Billy reads the amounts,
+ * currency and supplier from the document.
+ */
+export interface UploadOptions {
+  readonly createAttachment?: boolean;
+  readonly scan?: boolean;
+}
+
+/** A file from Billy's file storage: the body as it arrives, its type and, when the storage said, its size. */
+export interface UpstreamStream {
+  body: ReadableStream<Uint8Array>;
+  contentType: string;
+  sizeBytes?: number;
+}
+
+/** The stream stops with this text when the bytes hold the whole access token (in any of its forms). */
+export const STREAM_KEY_REFUSED = 'The file was stopped: its content matches the key of this instance.';
+/** The stream stops with this text when the file storage stops sending or the connection fails. */
+export const STREAM_FAILED = "The file could not be read to the end from Billy's file storage.";
+/** A file's download address that is not an https address without credentials, or that sends us elsewhere. */
+export const DOWNLOAD_REFUSED = "Refused: Billy gave the file's download address in a form this server does not open (only https, no redirects).";
 
 export const DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
 const MAX_RESPONSE_BYTES_LIMIT = 100 * 1024 * 1024;
@@ -154,7 +181,12 @@ export interface UpstreamClient {
    * POST of a file's raw bytes (Billy's POST /v2/files): the body is the
    * file, the name goes in X-Filename. Only the paths in ALLOWED_WRITES.
    */
-  upload<T>(path: string, bytes: Uint8Array, contentType: UploadContentType, fileName: string): Promise<T>;
+  upload<T>(path: string, bytes: Uint8Array, contentType: UploadContentType, fileName: string, options?: UploadOptions): Promise<T>;
+  /**
+   * GET a file from the download address Billy gave for it (a file's `downloadUrl`), as a stream. Only https, no
+   * redirects; the access token goes only to the API's own origin. The address is never quoted anywhere.
+   */
+  openDownload(downloadUrl: string): Promise<UpstreamStream>;
 }
 
 /**
@@ -172,6 +204,7 @@ export function readOnlyClient(client: UpstreamClient, toolName: string): Upstre
     put: refuse('PUT'),
     delete: refuse('DELETE'),
     upload: refuse('POST'),
+    openDownload: downloadUrl => client.openDownload(downloadUrl),
   };
 }
 
@@ -248,12 +281,83 @@ export class BillyClient implements UpstreamClient {
     return this.request<T>('DELETE', this.buildUrl(path));
   }
 
-  async upload<T>(path: string, bytes: Uint8Array, contentType: UploadContentType, fileName: string): Promise<T> {
+  async upload<T>(path: string, bytes: Uint8Array, contentType: UploadContentType, fileName: string, options: UploadOptions = {}): Promise<T> {
     // The name goes in a header: only a plain name of printable ASCII, so nothing can be added to the request.
     if (!/^[A-Za-z0-9 ._()-]{1,100}$/.test(fileName)) {
       throw new Error('Refused: the file name must be letters, digits, spaces and . _ ( ) - only.');
     }
-    return this.request<T>('POST', this.buildUrl(path), new RawBody(bytes, contentType, fileName));
+    return this.request<T>('POST', this.buildUrl(path), new RawBody(bytes, contentType, fileName, options));
+  }
+
+  /**
+   * GET a file from its download address (a file's `downloadUrl`) as a stream, for a host that passes it on to a
+   * person. Nothing is buffered and there is no size cap: the bytes go on as they arrive. Only an https address
+   * without credentials is opened (loopback http only when the API itself is on loopback, for local mocks); the access
+   * token is sent only when the address is on the API's own origin, never to a file storage elsewhere (the address
+   * carries its own access). One attempt; the timeout covers the headers, and after that each chunk must arrive within
+   * the same time, or the stream fails with STREAM_FAILED. A redirect is refused unread and never followed, and an
+   * error status is a BillyHttpError naming only the origin. The stream fails with STREAM_KEY_REFUSED, before the
+   * chunk that completes it is passed on, when the whole access token appears in the bytes. The address is never
+   * quoted: not in an error, not in a result, not in an audit record.
+   */
+  async openDownload(downloadUrl: string): Promise<UpstreamStream> {
+    const url = this.downloadAddress(downloadUrl);
+    const sameOrigin = this.baseUrl !== undefined && url.origin === new URL(this.baseUrl).origin;
+    const headers: Record<string, string> = sameOrigin
+      ? { ...this.headers(), Accept: '*/*' }
+      : { Accept: '*/*', 'User-Agent': USER_AGENT };
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () => controller.abort(new DOMException('The operation timed out.', 'TimeoutError')),
+      this.timeoutMs,
+    );
+    const release = await this.semaphore.acquire();
+    let response: Response;
+    try {
+      response = await this.fetchImpl(url.toString(), { method: 'GET', headers, redirect: 'manual', signal: controller.signal });
+    } catch (error) {
+      throw this.transportError('GET', url.origin, error);
+    } finally {
+      clearTimeout(timer);
+      release();
+    }
+    if (isRedirect(response.status)) {
+      await discardBody(response);
+      throw new Error(DOWNLOAD_REFUSED);
+    }
+    if (!response.ok) {
+      await discardBody(response);
+      throw new BillyHttpError({
+        status: response.status,
+        url: url.origin,
+        retryAfter: response.headers.get('retry-after') ?? undefined,
+        requestId: requestIdFrom(response.headers),
+      });
+    }
+    const declaredText = response.headers.get('content-length');
+    const declared = declaredText === null ? Number.NaN : Number(declaredText);
+    const contentType = response.headers.get('content-type') ?? 'application/octet-stream';
+    return {
+      body: guardedBody(response, controller, this.timeoutMs, this.redactor),
+      contentType: this.redactor.matches(contentType) ? 'application/octet-stream' : contentType,
+      ...(Number.isSafeInteger(declared) && declared >= 0 ? { sizeBytes: declared } : {}),
+    };
+  }
+
+  /** The download address as a URL, when it is one this server opens; else DOWNLOAD_REFUSED. */
+  private downloadAddress(downloadUrl: string): URL {
+    let url: URL;
+    try {
+      url = new URL(downloadUrl);
+    } catch {
+      throw new Error(DOWNLOAD_REFUSED);
+    }
+    if (url.username !== '' || url.password !== '') throw new Error(DOWNLOAD_REFUSED);
+    if (url.protocol === 'https:') return url;
+    // Plain http only to loopback, and only when the API itself is a local mock on loopback.
+    const apiOnLoopback = this.baseUrl !== undefined && isLocalHost(new URL(this.baseUrl).hostname);
+    if (url.protocol === 'http:' && apiOnLoopback && isLocalHost(url.hostname)) return url;
+    throw new Error(DOWNLOAD_REFUSED);
   }
 
   buildUrl(path: string, query?: Record<string, QueryValue>): string {
@@ -301,6 +405,8 @@ export class BillyClient implements UpstreamClient {
     if (body instanceof RawBody) {
       headers['Content-Type'] = body.contentType;
       headers['X-Filename'] = body.fileName;
+      if (body.options.createAttachment === true) headers['x-create-attachment'] = 'true';
+      if (body.options.scan === true) headers['x-should-scan'] = 'true';
       init.body = body.bytes as unknown as RequestInit['body'];
     } else if (body !== undefined) {
       headers['Content-Type'] = 'application/json';
@@ -620,6 +726,65 @@ async function readBillyVendorMessage(response: Response, redact: (text: string)
     await discardBody(response);
     return undefined;
   }
+}
+
+/**
+ * The body of a download, passed on chunk by chunk: each chunk must arrive within `timeoutMs`, and the stream stops
+ * (STREAM_KEY_REFUSED) before a chunk is passed on when the bytes so far, as Latin-1 text, hold a whole secret of the
+ * instance. The token is printable ASCII, so its bytes are the same in every ASCII-based encoding. A file that only
+ * shares some bytes with the token is passed on as it came.
+ */
+function guardedBody(
+  response: Response,
+  controller: AbortController,
+  timeoutMs: number,
+  redactor: SecretRedactor,
+): ReadableStream<Uint8Array> {
+  const reader = response.body?.getReader();
+  const lookBack = redactor.longestSecretLength();
+  let tail = '';
+  const stop = (out: { error(reason?: unknown): void }, text: string) => {
+    controller.abort();
+    reader?.cancel().catch(() => undefined);
+    out.error(new Error(text));
+  };
+  return new ReadableStream<Uint8Array>({
+    async pull(out) {
+      if (!reader) {
+        out.close();
+        return;
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const next = await Promise.race([
+          reader.read(),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error(STREAM_FAILED)), timeoutMs);
+          }),
+        ]);
+        if (next.done) {
+          out.close();
+          return;
+        }
+        const chunk = next.value;
+        const text = tail + Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength).toString('latin1');
+        if (redactor.holdsWholeSecret(text)) {
+          stop(out, STREAM_KEY_REFUSED);
+          return;
+        }
+        tail = lookBack > 0 ? text.slice(-lookBack) : '';
+        out.enqueue(chunk);
+      } catch {
+        stop(out, STREAM_FAILED);
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+    cancel() {
+      controller.abort();
+      return reader?.cancel().catch(() => undefined);
+    },
+  });
 }
 
 async function discardBody(response: Response): Promise<void> {

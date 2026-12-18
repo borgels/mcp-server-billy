@@ -166,22 +166,45 @@ describe('bills', () => {
 
     const { gw, calls } = billy(routes);
     const attempts: GatewayJsonObject[] = [
-      { billId: 'b1', fileName: 'invoice.png', contentBase64: PDF.toString('base64') },
       { billId: 'b1', fileName: 'invoice.pdf', contentBase64: Buffer.from('<html>not a pdf</html>').toString('base64') },
-      { billId: 'b1', fileName: 'invoice.exe', contentBase64: PDF.toString('base64') },
-      { billId: 'b1', fileName: 'faktura æ.pdf', contentBase64: PDF.toString('base64') },
-      { billId: 'b1', fileName: 'a\r\nX-Other: 1.pdf', contentBase64: PDF.toString('base64') },
+      { billId: 'b1', fileName: 'invoice.pdf', contentBase64: PDF.toString('base64'), contentType: 'image/png' },
       { billId: 'b1', fileName: 'invoice.pdf', contentBase64: 'not base64!' },
+      { billId: 'b1', fileName: 'invoice.pdf', contentBase64: `data:application/pdf;base64,${PDF.toString('base64')}` },
       { billId: 'b1', fileName: 'invoice.pdf', contentBase64: '' },
     ];
     for (const input of attempts) {
-      expect((await gw.callTool('attach_bill_file', input)).isError, JSON.stringify(input.fileName)).toBe(true);
+      const refused = await gw.callTool('attach_bill_file', input);
+      expect(refused.isError, String(input.contentType ?? input.contentBase64).slice(0, 30)).toBe(true);
+      expect(refused.content[0]?.text).toMatch(/Nothing was sent|Invalid input/);
     }
     expect(calls).toHaveLength(0);
 
     const voided = await gw.callTool('attach_bill_file', { billId: 'b2', fileName: 'invoice.pdf', contentBase64: PDF.toString('base64') });
     expect(voided.isError).toBe(true);
     expect(calls.map(c => c.method)).toEqual(['GET']);
+  });
+});
+
+describe('the name a file is uploaded with', () => {
+  it('keeps a plain name, makes any other one plain and sets the ending to the file\'s type', async () => {
+    const sent = async (fileName: string, content = PDF) => {
+      const { gw, calls } = billy({
+        'GET /bills/b1': { bill: { id: 'b1', state: 'draft' } },
+        'POST /files': { files: [{ id: 'f1' }] },
+        'POST /attachments': { attachments: [{ id: 'att1', fileId: 'f1' }] },
+      });
+      const result = await gw.callTool('attach_bill_file', { billId: 'b1', fileName, contentBase64: content.toString('base64') });
+      expect(result.isError, fileName).toBeUndefined();
+      return calls.find(call => call.path === '/files')?.headers.get('x-filename');
+    };
+    expect(await sent('Kvittering (1).pdf')).toBe('Kvittering (1).pdf');
+    expect(await sent('faktura æøå.pdf')).toBe('faktura ___.pdf');
+    expect(await sent('a\r\nX-Other: 1.pdf')).toBe('aX-Other_ 1.pdf');
+    expect(await sent('D:\\bilag\\faktura.pdf')).toBe('faktura.pdf');
+    expect(await sent('invoice.png')).toBe('invoice.png.pdf');
+    expect(await sent('scan')).toBe('scan.pdf');
+    expect(await sent('photo.JPEG', Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2]))).toBe('photo.JPEG');
+    expect(await sent('x'.repeat(150) + '.pdf')).toBe('x'.repeat(96) + '.pdf');
   });
 });
 

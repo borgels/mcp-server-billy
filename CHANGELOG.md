@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.9.0
+
+Files in and out, the same way as every server (`src/attachments.ts`, shared
+from the template 0.10.0). Against answers shaped as Billy's API documentation
+shows them; not tried against a live company.
+
+- `billy_attach_bill_file` checks the file with `decodeFileInput`: strict
+  base64 (a `data:` prefix is refused), at most 10 MB judged from the length
+  before it is decoded, the type from the first bytes (PDF, PNG or JPEG), and a
+  new optional `contentType` that must name the same type. The fields are the
+  same as before. The name no longer has to be plain ASCII with a matching
+  ending: the name sent in `X-Filename` is made plain (other characters become
+  `_`, at most 100 characters) and gets the ending of the file's type.
+- New: `billy_attach_invoice_file` (a file on a sales invoice or credit note)
+  and `billy_attach_daybook_transaction_file` (the voucher on a daybook
+  transaction), both refusing a voided record, and `billy_upload_inbox_file`
+  (a file in the inbox, `x-create-attachment`, read by Billy with
+  `x-should-scan` unless `scan` is false).
+- New: `billy_list_attachments` (the files of a bill, an invoice or a daybook
+  transaction, or the inbox with `unhandled`) and `billy_get_attachment_file`
+  (a short-lived link from the host's `fileLinks`, with a small JPEG or PNG
+  shown as an image in `shown`). `gateway.openFile` streams the file from
+  Billy's download address: only https, no redirects, the access token only
+  to the API's own origin, and the stream stopped if it holds the token.
+  Billy's download address and the bytes are never in an answer.
+- The four tools that take a file carry the catalog mark `file`
+  (`GatewayFileField`). A content type that leaves the server is
+  `type/subtype` only (`src/billy/content-type.ts`).
+- The audit no longer keeps a hash of a file name: no file, name or type is
+  audited. `attachmentId` and `daybookTransactionId` are audited as record
+  pseudonyms.
+- No tool deletes an attachment or a file.
+- Shared files synced from the template 0.10.0 (`src/attachments.ts`,
+  `src/functions.ts`, CI and release workflows, the conformance test). The
+  weekly rebuild comment keeps `node:26-alpine`, the image this server uses.
+
 ## 0.8.0
 
 - Billy's message on a refusal (`src/vendor-message.ts`, shared with every

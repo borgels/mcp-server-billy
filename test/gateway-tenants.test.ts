@@ -208,6 +208,11 @@ const SAMPLE_INPUTS: Record<string, GatewayJsonObject> = {
     lines: [{ accountId: 'a1', taxRateId: 't1', description: 'Paper', amount: 100 }],
   },
   attach_bill_file: { billId: 'b2', fileName: 'receipt.pdf', contentBase64: Buffer.from('%PDF-1.4 test').toString('base64') },
+  attach_invoice_file: { invoiceId: 'i2', fileName: 'order.pdf', contentBase64: Buffer.from('%PDF-1.4 test').toString('base64') },
+  attach_daybook_transaction_file: { daybookTransactionId: 'd1', fileName: 'receipt.pdf', contentBase64: Buffer.from('%PDF-1.4 test').toString('base64') },
+  upload_inbox_file: { fileName: 'receipt.pdf', contentBase64: Buffer.from('%PDF-1.4 test').toString('base64') },
+  list_attachments: { unhandled: true },
+  get_attachment_file: { attachmentId: 'att1' },
   approve_bill: { billId: 'b2' },
   delete_draft_bill: { billId: 'b2' },
 };
@@ -229,6 +234,11 @@ async function catalogFetch(input: string | URL | Request, init?: RequestInit): 
   if (path.endsWith('/bills/b2')) return Response.json({ bill: { id: 'b2', state: 'draft' }, bills: [{ id: 'b2' }] });
   if (path.includes('/bills/')) return Response.json({ bill: { id: 'b1', organizationId: 'x1', type: 'bill', state: 'approved', isPaid: false, balance: 100, currencyId: 'DKK' } });
   if (path.includes('/accounts/')) return Response.json({ account: { id: 'a1', isPaymentEnabled: true, currencyId: 'DKK' } });
+  if (path.includes('/daybookTransactions/')) return Response.json({ daybookTransaction: { id: 'd1', state: 'draft' } });
+  if (path.includes('/attachments/')) return Response.json({ attachment: { id: 'att1', fileId: 'f1', ownerReference: 'bill:b2' } });
+  if (path.includes('/files/')) {
+    return Response.json({ file: { id: 'f1', fileName: 'receipt.pdf', fileType: 'application/pdf', fileSize: 13, downloadUrl: 'https://files.example.test/f1' } });
+  }
   // Every list and record root key the tools read, and one changed record for every write.
   const roots = ['organization', 'contact', 'product'];
   const lists = ['contacts', 'products', 'invoices', 'bills', 'accounts', 'postings', 'daybooks', 'daybookTransactions', 'taxRates', 'bankPayments', 'files', 'attachments'];
@@ -237,6 +247,8 @@ async function catalogFetch(input: string | URL | Request, init?: RequestInit): 
   return Response.json({
     ...Object.fromEntries(roots.map(key => [key, { id: asked && key !== 'organization' ? decodeURIComponent(asked) : 'x1' }])),
     ...Object.fromEntries(lists.map(key => [key, [{ id: asked ? decodeURIComponent(asked) : 'x1' }]])),
+    // An upload to the inbox answers with the file and the attachment made for it.
+    attachments: [{ id: 'x1', fileId: 'x1' }],
   });
 }
 
@@ -297,20 +309,29 @@ describe('tool catalog', () => {
       const input = entry.batch && rowInput ? { items: [rowInput] } : rowInput;
       expect(input, `sample input for ${entry.name}`).toBeDefined();
       const fetchImpl = vi.fn(catalogFetch);
-      const gw = createBillyGateway({ accessToken: KEY_A, baseUrl: BASE, fetchImpl: fetchImpl as unknown as typeof fetch });
+      const gw = createBillyGateway({
+        accessToken: KEY_A,
+        baseUrl: BASE,
+        fetchImpl: fetchImpl as unknown as typeof fetch,
+        fileLinks: async () => ({ url: 'https://host.example.test/f/1', expiresAt: '2026-12-18T12:00:00Z' }),
+      });
       const result = await gw.callTool(entry.name, input!);
       expect(result.isError, texts(result).join(' ')).toBeUndefined();
 
+      // A path segment that comes from Billy's answer, not from the input (a file id), matches any one segment.
       const declared = entry.upstream.map(op => ({
         method: op.method,
-        path: op.path.replace(/\{(\w+)\}/g, (_, name: string) => encodeURIComponent(String(rowInput![name] ?? ''))),
+        path: op.path.replace(/\{(\w+)\}/g, (_, name: string) =>
+          rowInput![name] === undefined ? '[^/]+' : encodeURIComponent(String(rowInput![name])).replace(/[.]/g, '\\.'),
+        ),
       }));
       const made = (fetchImpl.mock.calls as unknown as Array<[string, RequestInit]>).map(([url, init]) => ({
         method: init.method,
         path: new URL(url).pathname.slice(new URL(BASE).pathname.length),
       }));
       for (const request of made) {
-        expect(declared, `${entry.name} made ${request.method} ${request.path}`).toContainEqual(request);
+        const known = declared.some(op => op.method === request.method && new RegExp(`^${op.path}$`).test(request.path));
+        expect(known, `${entry.name} made ${request.method} ${request.path}`).toBe(true);
       }
     }
   });

@@ -42,6 +42,27 @@ function minNodeMajor(range: string | undefined): number {
   return majors.length ? Math.min(...majors) : 0;
 }
 
+/** The file types of src/attachments.ts (FILE_TYPES), by short name. */
+const FILE_TYPE_NAMES = ['pdf', 'jpeg', 'png', 'heic', 'tiff', 'gif', 'webp', 'xml'];
+
+/**
+ * A tool that takes a file (src/attachments.ts) says where it goes: `field`, and `nameField` and `typeField` when
+ * present, are strings in the tool's input schema; `maxBytes` is a positive whole number; `types` are known types.
+ */
+function checkFileMark(name: string, file: unknown, inputSchema: unknown): void {
+  const mark = (file ?? {}) as { field?: unknown; nameField?: unknown; typeField?: unknown; maxBytes?: unknown; types?: unknown };
+  const properties = ((inputSchema as { properties?: unknown } | undefined)?.properties ?? {}) as Record<string, { type?: unknown }>;
+  expect(typeof mark.field, `${name}: file.field`).toBe('string');
+  for (const key of ['field', 'nameField', 'typeField'] as const) {
+    const field = mark[key];
+    if (key !== 'field' && field === undefined) continue;
+    expect(typeof field === 'string' && properties[field]?.type === 'string', `${name}: file.${key} is a string field of the input`).toBe(true);
+  }
+  expect(Number.isSafeInteger(mark.maxBytes) && (mark.maxBytes as number) > 0, `${name}: file.maxBytes`).toBe(true);
+  expect(Array.isArray(mark.types) && mark.types.length > 0, `${name}: file.types`).toBe(true);
+  for (const type of mark.types as unknown[]) expect(FILE_TYPE_NAMES, `${name}: file type ${String(type)}`).toContain(type);
+}
+
 /** A product name that happens to contain the words, not a description of our license. */
 const PRODUCT_NAMES = /\b(?:Magento|Mage-OS) Open Source\b/g;
 
@@ -191,6 +212,24 @@ describe('source', () => {
         expect((tool.outputSchema as { type?: string }).type, `${name}: outputSchema`).toBe('object');
       }
       expect(Array.isArray(tool.upstream), `${name}: upstream`).toBe(true);
+      if (tool.file !== undefined) checkFileMark(name, tool.file, tool.inputSchema);
     }
+  });
+
+  it.runIf(hasGateway)('labels every tool with business functions from the shared list, once the server says it does', async () => {
+    // src/functions.ts is shared. A server says it labels by exporting `<name>ServerInfo` with `functionsVersion`;
+    // from then on every tool has `functions`, every id is on the list and not deprecated, and a read tool has none.
+    // A server that does not say so yet is not held to it: the host shows it as not labelled.
+    const specifier = '../src/gateway.js';
+    const gateway = (await import(specifier)) as Record<string, unknown>;
+    const infos = Object.entries(gateway).filter(([name]) => name.endsWith('ServerInfo'));
+    if (infos.length === 0) return;
+    expect(infos.map(([name]) => name)).toHaveLength(1);
+    const info = infos[0]?.[1] as { functionsVersion?: unknown; vendorApi?: unknown };
+    expect(info.vendorApi === null || (typeof info.vendorApi === 'string' && info.vendorApi.trim() !== ''), 'vendorApi').toBe(true);
+    const catalog = Object.entries(gateway).find(([name, value]) => name.endsWith('ToolCatalog') && Array.isArray(value))?.[1];
+    const check = gateway.functionLabelProblems as (tools: unknown, functionsVersion: unknown) => string[];
+    expect(typeof check, 'functionLabelProblems from src/functions.ts').toBe('function');
+    expect(check(catalog, info.functionsVersion)).toEqual([]);
   });
 });

@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { ConfigError, readEnvBoolean, readEnvList } from '../config-env.js';
 import type { SecretRedactor } from '../errors.js';
+import type { FileLinkRequest, FileLinkResult } from '../attachments.js';
 
 /**
  * Server-side guards that apply to every tool call, whether it arrives over
@@ -63,7 +64,16 @@ export interface ResolvedInstancePolicy {
 export interface CallScope {
   readonly policy?: ResolvedInstancePolicy;
   readonly redactor?: SecretRedactor;
+  /**
+   * The host's short-lived file links (src/attachments.ts) for this call, wrapped by the gateway: it adds the tool's
+   * gateway name and checks the ids before the host sees them. Absent on the MCP server and when the host gave no
+   * `fileLinks`: a tool that shows a file is then refused.
+   */
+  readonly fileLinks?: CallFileLinks;
 }
+
+/** A link for a file of the tool in progress: the request without the tool, which the gateway fills in. */
+export type CallFileLinks = (file: Omit<FileLinkRequest, 'tool'>) => Promise<FileLinkResult>;
 
 const callScope = new AsyncLocalStorage<CallScope>();
 
@@ -114,6 +124,11 @@ export function runInCallScope<T>(scope: CallScope, work: () => T): T {
 /** The host's policy of the call in progress, or undefined (the environment applies). */
 export function currentInstancePolicy(): ResolvedInstancePolicy | undefined {
   return callScope.getStore()?.policy;
+}
+
+/** The host's file links for the call in progress (see CallScope.fileLinks), or undefined. */
+export function currentFileLinks(): CallFileLinks | undefined {
+  return callScope.getStore()?.fileLinks;
 }
 
 /** The redactor of the instance whose call is in progress, if any. */

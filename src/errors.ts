@@ -112,6 +112,21 @@ export class SecretRedactor {
     return this;
   }
 
+  /** The length of the longest secret form, in characters (0 without secrets): how much of a stream to look back. */
+  longestSecretLength(): number {
+    let longest = 0;
+    for (const secret of this.secrets) longest = Math.max(longest, secret.length);
+    return longest;
+  }
+
+  /** Whether the text holds one of the secrets whole, in any of its forms (pieces are not looked for). */
+  holdsWholeSecret(text: string): boolean {
+    for (const secret of this.secrets) {
+      if (text.includes(secret)) return true;
+    }
+    return false;
+  }
+
   /** Whether this exact value is one of this instance's secrets. */
   hasSecret(value: string): boolean {
     return this.secrets.has(value);

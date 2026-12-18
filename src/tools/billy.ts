@@ -18,7 +18,9 @@ import { leaksSecret } from '../key-admission.js';
 import {
   approveBill,
   approveInvoice,
-  attachBillFile,
+  ATTACHMENT_SORT,
+  ATTACHMENT_TYPES,
+  attachFile,
   BILL_FILTERS,
   checkConnection,
   createContact,
@@ -29,12 +31,14 @@ import {
   createProduct,
   deleteDraftBill,
   deleteDraftInvoice,
+  getAttachmentFile,
   getBill,
   getContact,
   getInvoice,
   getOrganization,
   getProduct,
   listAccounts,
+  listAttachments,
   listBills,
   listContacts,
   listDaybooks,
@@ -43,8 +47,11 @@ import {
   listPostings,
   listProducts,
   listTaxRates,
+  MAX_FILE_BASE64,
   MAX_FILE_BYTES,
   MAX_PAGE_SIZE,
+  openAttachmentFile,
+  type OpenedUpstreamFile,
   MAX_SCAN_RECORDS,
   registerPayment,
   sendInvoiceEmail,
@@ -53,7 +60,9 @@ import {
   updateContact,
   updateInvoiceDraft,
   updateProduct,
+  uploadInboxFile,
 } from '../billy/resources.js';
+import type { FileType } from '../attachments.js';
 import { checkInputPolicy, checkToolPolicy, currentInstancePolicy, isToolDisabled, redactInScope, runInCallScope, validatePolicyConfig } from '../billy/policy.js';
 import {
   COUNTRY_PATTERN,
@@ -102,7 +111,7 @@ export interface RedactingClient extends UpstreamClient {
 export type BillyChangeAction = 'create' | 'update' | 'approve' | 'register_payment' | 'send' | 'attach' | 'delete';
 
 /** The kind of record a write tool touches. */
-export type BillyChangeRecord = 'contact' | 'product' | 'invoice' | 'bill' | 'payment' | 'daybook_transaction';
+export type BillyChangeRecord = 'contact' | 'product' | 'invoice' | 'bill' | 'payment' | 'daybook_transaction' | 'attachment';
 
 /**
  * The type a logged value must have; anything else is left out of the values.
@@ -189,6 +198,19 @@ export interface ToolDefinition<S extends z.ZodRawShape = z.ZodRawShape> {
    * gateway's `structuredContent` in this form.
    */
   outputSchema?: { readonly [key: string]: unknown };
+  /**
+   * A tool that puts a file into Billy (src/attachments.ts): `field` is the input field with the file as base64,
+   * `nameField` and `typeField` the fields with its name and MIME type, `maxBytes` the largest file (decoded) and
+   * `types` the accepted types. The handler checks the file with decodeFileInput and the same rules. Published as
+   * `file` in the gateway catalog, so a host can fill the field itself.
+   */
+  file?: { field: string; nameField?: string; typeField?: string; maxBytes: number; types: readonly FileType[] };
+  /**
+   * A tool that shows a file as a link (src/attachments.ts): opens the file as a stream when the host's link is
+   * opened (the gateway's openFile). It gets the ids the handler gave the host's `fileLinks` hook, checked with the
+   * tool's own input schema, and runs under the same policy and audit as the tool.
+   */
+  openFile?: (client: UpstreamClient, ids: Record<string, string>) => Promise<OpenedUpstreamFile>;
   /** Cross-field checks the schema shape cannot express. Returns a refusal or undefined. */
   check?: (input: Record<string, unknown>) => string | undefined;
   /**
@@ -293,8 +315,35 @@ function atLeastOneChange(fields: readonly string[]) {
 }
 
 const WRITE_NOTE = 'Off unless writes are enabled (BILLY_ENABLE_WRITES, or the gateway host policy enableWrites).';
-/** Longest base64 text of a file of MAX_FILE_BYTES. */
-const MAX_BASE64_LENGTH = Math.ceil(MAX_FILE_BYTES / 3) * 4;
+/** The input fields of a file (src/attachments.ts), the same on every tool that puts a file into Billy. */
+const fileShape = {
+  fileName: z
+    .string()
+    .trim()
+    .min(1)
+    .max(255)
+    .describe('The file name, such as receipt.pdf. Characters a header cannot carry become _, and the ending is set to match the file.'),
+  contentBase64: z
+    .string()
+    .min(1)
+    .max(MAX_FILE_BASE64)
+    .describe('The file content as standard base64, padded, without line breaks or a data: prefix.'),
+  contentType: z
+    .string()
+    .trim()
+    .max(100)
+    .optional()
+    .describe('The MIME type, such as application/pdf. Checked against the content, which decides the type.'),
+};
+/** The catalog mark of a tool that takes a file in fileShape. */
+const FILE_MARK = {
+  field: 'contentBase64',
+  nameField: 'fileName',
+  typeField: 'contentType',
+  maxBytes: MAX_FILE_BYTES,
+  types: ATTACHMENT_TYPES,
+} as const;
+const FILE_RULE = `PDF, PNG or JPEG of at most ${MAX_FILE_BYTES / 1024 / 1024} MB, given as base64 in contentBase64 with its name. The type is read from the file itself`;
 const LIST_NOTE = `Reads every page (at most ${MAX_SCAN_RECORDS} records) and filters here; complete is false when there were more.`;
 
 const BASE_TOOLS: ToolDefinition[] = [
@@ -847,20 +896,10 @@ const BASE_TOOLS: ToolDefinition[] = [
   defineTool({
     name: 'billy_attach_bill_file',
     title: 'Attach file to bill (Billy)',
-    description: `Attach a file to a bill: the supplier's invoice or a receipt, as PDF, PNG or JPEG of at most ${MAX_FILE_BYTES / 1024 / 1024} MB, given as base64. The type is read from the file itself, and the name must end in .pdf, .png, .jpg or .jpeg to match. Refuses a voided bill. ${WRITE_NOTE}`,
+    description: `Attach a file to a bill: the supplier's invoice or a receipt, as ${FILE_RULE}. Refuses a voided bill. A bill keeps every file it has; nothing is replaced or deleted. ${WRITE_NOTE}`,
     inputShape: {
       billId: recordId('The bill, from list_bills or create_draft_bill.'),
-      fileName: z
-        .string()
-        .trim()
-        .regex(/^[A-Za-z0-9 ._()-]{1,100}$/)
-        .regex(/\.(pdf|png|jpe?g)$/i)
-        .describe('File name of letters, digits, spaces and . _ ( ) -, ending in .pdf, .png, .jpg or .jpeg.'),
-      contentBase64: z
-        .string()
-        .max(MAX_BASE64_LENGTH)
-        .regex(/^[A-Za-z0-9+/]+={0,2}$/)
-        .describe('The file, base64-encoded.'),
+      ...fileShape,
     },
     annotations: WRITE_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
@@ -870,8 +909,101 @@ const BASE_TOOLS: ToolDefinition[] = [
       { access: 'write', method: 'POST', path: '/files' },
       { access: 'write', method: 'POST', path: '/attachments' },
     ],
+    file: FILE_MARK,
     change: change('attach', 'bill', { billId: 'recordId' }),
-    handler: async (client, input) => attachBillFile(client, input),
+    handler: async (client, input) => attachFile(client, 'bill', input.billId, input),
+  }),
+  defineTool({
+    name: 'billy_attach_invoice_file',
+    title: 'Attach file to invoice (Billy)',
+    description: `Attach a file to a sales invoice or credit note: an order, a delivery note or other documentation, as ${FILE_RULE}. Refuses a voided invoice. The invoice and its amounts are not changed, and an invoice keeps every file it has. ${WRITE_NOTE}`,
+    inputShape: {
+      invoiceId: recordId('The invoice, from list_invoices.'),
+      ...fileShape,
+    },
+    annotations: WRITE_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Attached the file to the invoice.',
+    upstream: [
+      { access: 'read', method: 'GET', path: '/invoices/{invoiceId}' },
+      { access: 'write', method: 'POST', path: '/files' },
+      { access: 'write', method: 'POST', path: '/attachments' },
+    ],
+    file: FILE_MARK,
+    change: change('attach', 'invoice', { invoiceId: 'recordId' }),
+    handler: async (client, input) => attachFile(client, 'invoice', input.invoiceId, input),
+  }),
+  defineTool({
+    name: 'billy_attach_daybook_transaction_file',
+    title: 'Attach file to daybook transaction (Billy)',
+    description: `Attach the voucher (a receipt, an invoice) to a transaction in a daybook (kassekladde), as ${FILE_RULE}. Refuses a voided transaction. The transaction is not changed or approved, and keeps every file it has. ${WRITE_NOTE}`,
+    inputShape: {
+      daybookTransactionId: recordId('The daybook transaction, from list_daybook_transactions or create_daybook_transaction.'),
+      ...fileShape,
+    },
+    annotations: WRITE_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Attached the file to the daybook transaction.',
+    upstream: [
+      { access: 'read', method: 'GET', path: '/daybookTransactions/{daybookTransactionId}' },
+      { access: 'write', method: 'POST', path: '/files' },
+      { access: 'write', method: 'POST', path: '/attachments' },
+    ],
+    file: FILE_MARK,
+    change: change('attach', 'daybook_transaction', { daybookTransactionId: 'recordId' }),
+    handler: async (client, input) => attachFile(client, 'daybookTransaction', input.daybookTransactionId, input),
+  }),
+  defineTool({
+    name: 'billy_upload_inbox_file',
+    title: 'Put file in the inbox (Billy)',
+    description: `Put a file in Billy's inbox of documents waiting to become a bill, an invoice or a daybook transaction (an attachment with no owner), as ${FILE_RULE}. Billy reads the amounts, date and supplier from it unless scan is false. Nothing is booked. ${WRITE_NOTE}`,
+    inputShape: {
+      ...fileShape,
+      scan: z.boolean().optional().describe('Let Billy read the amounts, date and supplier from the document (default true).'),
+    },
+    annotations: WRITE_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Put the file in the inbox.',
+    upstream: [{ access: 'write', method: 'POST', path: '/files' }],
+    file: FILE_MARK,
+    change: change('create', 'attachment', { scan: 'flag' }),
+    handler: async (client, input) => uploadInboxFile(client, input),
+  }),
+  defineTool({
+    name: 'billy_list_attachments',
+    title: 'List attachments (Billy)',
+    description:
+      "List the files attached to one bill, invoice or daybook transaction, or the inbox of documents waiting to be booked (unhandled), with each file's name, type and size. Get a file with get_attachment_file.",
+    inputShape: {
+      billId: recordId('Only the attachments of this bill.').optional(),
+      invoiceId: recordId('Only the attachments of this invoice.').optional(),
+      daybookTransactionId: recordId('Only the attachments of this daybook transaction.').optional(),
+      unhandled: z.boolean().optional().describe('true: only the inbox, attachments with no owner yet. false: only attachments with an owner.'),
+      q: text(200).optional().describe('Free-text search, at least two characters.'),
+      ...pageShape,
+      sortProperty: z.enum(ATTACHMENT_SORT).optional().describe('Sort by priority, amount, documentDate, createdTime or supplier.'),
+    },
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Listed attachments.',
+    upstream: [{ access: 'read', method: 'GET', path: '/attachments' }],
+    handler: async (client, input) => listAttachments(client, input),
+  }),
+  defineTool({
+    name: 'billy_get_attachment_file',
+    title: 'Get attachment file (Billy)',
+    description:
+      'Get a link to the file of one attachment (a PDF, a photo of a receipt), with its name, type and size. The person opens the file through the link; a small image is also shown. The link works for a short time only.',
+    inputShape: { attachmentId: recordId('The attachment, from list_attachments.') },
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Fetched a link to the attachment file.',
+    upstream: [
+      { access: 'read', method: 'GET', path: '/attachments/{attachmentId}' },
+      { access: 'read', method: 'GET', path: '/files/{fileId}' },
+    ],
+    handler: async (client, input) => getAttachmentFile(client, input),
+    openFile: async (client, ids) => openAttachmentFile(client, { attachmentId: ids.attachmentId ?? '' }),
   }),
   defineTool({
     name: 'billy_approve_bill',
@@ -1324,6 +1456,7 @@ export async function executeTool(
   client: RedactingClient,
   input: Record<string, unknown>,
   context?: CallContext,
+  run?: (client: UpstreamClient, input: Record<string, unknown>) => Promise<unknown>,
 ): Promise<unknown> {
   const { requestId, caller } = normaliseCallContext(context);
   // A batch is audited as one call with its number of rows; the outcome per row goes in the finish record as counts.
@@ -1351,7 +1484,8 @@ export async function executeTool(
 
   try {
     const handlerClient = tool.annotations.readOnlyHint ? readOnlyClient(client, tool.name) : client;
-    const result = await tool.handler(handlerClient, input as never);
+    // `run` instead of the handler: the same call under the same policy and audit (the gateway's openFile).
+    const result = run ? await run(handlerClient, input) : await tool.handler(handlerClient, input as never);
     const batch = asBatchOutcome(tool, result);
     await writeAuditEvent({
       requestId,

@@ -142,7 +142,7 @@ function errorFields(summary: ReturnType<typeof auditErrorSummary>) {
  * (HMAC-SHA-256 with the host's policy.pseudonymKey, else SHA-256), which
  * still tie the lines about one record together.
  */
-const RECORD_ID_FIELDS = ['contactId', 'contactPersonId', 'productId', 'invoiceId', 'billId', 'accountId', 'cashAccountId', 'transactionId', 'daybookId'] as const;
+const RECORD_ID_FIELDS = ['contactId', 'contactPersonId', 'productId', 'invoiceId', 'billId', 'accountId', 'cashAccountId', 'transactionId', 'daybookId', 'daybookTransactionId', 'attachmentId'] as const;
 
 /** Fields logged in clear text: values from fixed lists, dates, amounts, currency codes and paging. Extend per tool. */
 const ID_FIELDS = [
@@ -154,9 +154,11 @@ const ID_FIELDS = [
   'amount',
   'currencyId',
   'page',
+  'unhandled',
+  'scan',
 ] as const;
 
-/** Free-text fields are hashed so user-written text does not land in the log. */
+/** Free-text fields are hashed so user-written text does not land in the log. A file, its name and type never do. */
 const FREE_TEXT_FIELDS = [
   'name',
   'query',
@@ -170,7 +172,6 @@ const FREE_TEXT_FIELDS = [
   'description',
   'contactMessage',
   'emailSubject',
-  'fileName',
 ] as const;
 
 /** Lists in a write (lines, contact persons, prices): only how many entries are logged. */

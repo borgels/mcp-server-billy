@@ -50,7 +50,8 @@ export async function sendRow<I>(
     post: (path, body, query) => write(() => client.post(path, body, query)),
     put: (path, body) => write(() => client.put(path, body)),
     delete: path => write(() => client.delete(path)),
-    upload: (path, bytes, contentType, fileName) => write(() => client.upload(path, bytes, contentType, fileName)),
+    upload: (path, bytes, contentType, fileName, options) => write(() => client.upload(path, bytes, contentType, fileName, options)),
+    openDownload: downloadUrl => client.openDownload(downloadUrl),
   };
   try {
     return await handler(view, item);
