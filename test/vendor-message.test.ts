@@ -10,7 +10,7 @@ import {
   vendorMessageInForm,
 } from '../src/vendor-message.js';
 
-const SECRET = 'sk-test-Hq2Zp9Wm4Xc7';
+const SECRET = 'sk-test-Hq2Zp9Wm4Xc7'; // gitleaks:allow (a test value, not a key)
 const redact = (text: string) => text.split(SECRET).join('‹redacted›');
 
 describe('vendorMessageFrom', () => {

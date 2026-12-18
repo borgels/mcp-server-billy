@@ -90,7 +90,7 @@ const DOTTED_TOKEN = /\b[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\
 const PERSONAL_NUMBER = /\b\d{6}-?\d{4}\b/g;
 const DIGITS = /\b\d{9,}\b/g;
 /** Control and direction characters, which could hide or reorder text. */
-const CONTROL = /[\u0000-\u001f\u007f-\u009f​-‏ -‮⁦-⁩﻿]/g;
+const CONTROL = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g;
 /** A line of a stack trace, or where one begins. */
 const STACK_LINE = /^\s*(?:at\s+\S|File\s+"|Traceback\b|Caused by:|\.{3}\s*\d+\s+more\b|[\w$.]+(?:Exception|Error):\s*$)/;
 /** A source position (file.ts:12 or file.java:12:3). */

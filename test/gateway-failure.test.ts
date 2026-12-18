@@ -186,7 +186,7 @@ describe('the vendor message on a refusal', () => {
   });
 
   it('cleans the key, addresses, e-mail addresses, ids and stack traces out of it', async () => {
-    const accessToken = 'live-Key-7Hq2Zp9Wm4Xc';
+    const accessToken = 'live-Key-7Hq2Zp9Wm4Xc'; // gitleaks:allow (a test value, not a key)
     const body = {
       errorMessage: `Rejected ${accessToken} from https://api.example.test/v2/invoices?token=abc for jane@example.com, id ${UUID}, cpr 010190-1234, see 10.0.0.12\n    at Handler (/srv/app/handler.js:12:5)`,
     };
