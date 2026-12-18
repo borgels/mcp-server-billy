@@ -8,6 +8,7 @@ import {
   readVendorMessage,
   vendorMessageFrom,
   vendorMessageInForm,
+  withoutCutWord,
 } from '../src/vendor-message.js';
 
 // Built at runtime, so no secret scanner takes the test for a leak.
@@ -142,6 +143,14 @@ describe('readVendorMessage', () => {
     expect(await readVendorMessage(json(422), redact)).toBe('name is required');
     expect(await readVendorMessage(json(500), redact)).toBeUndefined();
     expect(await readVendorMessage(new Response(null, { status: 400 }), redact)).toBeUndefined();
+  });
+
+  it('drops the last word of an answer that was read only in part, so a cut secret never shows', async () => {
+    const text = `Bad value${' '.repeat(MAX_VENDOR_ERROR_BYTES - 'Bad value '.length - 5)} ${SECRET}`;
+    const message = await readVendorMessage(new Response(text, { status: 400 }), redact);
+    expect(message).toBe('Bad value');
+    expect(withoutCutWord('one two thr')).toBe('one two');
+    expect(withoutCutWord('nospace')).toBe('');
   });
 
   it(`reads at most ${MAX_VENDOR_ERROR_BYTES} bytes`, async () => {

@@ -1,6 +1,6 @@
 import { ConfigError, readEnvBoolean, readEnvInteger, readEnvString, type Env } from '../config-env.js';
 import { BillyHttpError, describeUrl, parseRetryAfterMs, requestIdFrom, SecretRedactor, UpstreamRedirectError } from '../errors.js';
-import { carriesVendorMessage, MAX_VENDOR_ERROR_BYTES, vendorMessageFrom } from '../vendor-message.js';
+import { carriesVendorMessage, MAX_VENDOR_ERROR_BYTES, vendorMessageFrom, withoutCutWord } from '../vendor-message.js';
 import { USER_AGENT } from '../version.js';
 
 export interface BillyClientOptions {
@@ -603,8 +603,10 @@ async function readBillyVendorMessage(response: Response, redact: (text: string)
     return undefined;
   }
   try {
-    const { bytes } = await readUpTo(response, MAX_VENDOR_ERROR_BYTES);
-    const text = new TextDecoder().decode(bytes).trim();
+    const { bytes, exceeded } = await readUpTo(response, MAX_VENDOR_ERROR_BYTES);
+    // An answer read only in part loses its last word: it may be the start of a secret, cut in two.
+    const decoded = new TextDecoder().decode(bytes);
+    const text = (exceeded ? withoutCutWord(decoded) : decoded).trim();
     if (!text.startsWith('{') && !text.startsWith('[')) return vendorMessageFrom(text, redact);
     let parsed: unknown;
     try {

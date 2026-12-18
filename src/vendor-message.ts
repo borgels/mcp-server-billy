@@ -75,7 +75,7 @@ const EMAIL = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const HOST_PATH = /\b[a-z0-9-]+(?:\.[a-z0-9-]+)+\/[^\s"'<>)]*/gi;
 /** A host name on its own, ending in a common or an internal top-level domain. */
 const HOST =
-  /\b(?:[a-z0-9-]+\.)+(?:local|localdomain|localhost|internal|intern|lan|corp|home|test|example|invalid|com|net|org|info|biz|io|co|dk|no|se|fi|is|de|at|ch|nl|be|lu|fr|es|it|pt|eu|uk|ie|pl|cz|ee|lv|lt|us|ca|au|cloud|app|dev|ai|xyz|online|site|tech|me|tv)\b/gi;
+  /\b(?:[a-z0-9-]+\.)+(?:local|localdomain|localhost|internal|intern|lan|corp|home|test|example|invalid|com|net|org|info|biz|io|co|dk|no|se|fi|is|de|at|ch|nl|be|lu|fr|es|it|pt|eu|uk|ie|pl|cz|ee|lv|lt|gr|hu|ro|bg|hr|si|sk|ru|ua|tr|us|ca|mx|br|au|nz|za|jp|cn|in|gov|edu|mil|int|cloud|app|dev|ai|xyz|online|site|tech|me|tv)\b/gi;
 /** A file path: with a file ending, under a system folder, on a Windows drive or on a network share. */
 const FILE_PATH =
   /(?:\\\\[^\s"'<>\\]+(?:\\[^\s"'<>]*)?|\b[A-Za-z]:\\[^\s"'<>]+|(?<![\w.])\/(?:etc|var|srv|home|usr|opt|app|tmp|root|mnt|data|run|proc)\/[^\s"'<>]*|(?<![\w.])\/[\w.-]+(?:\/[\w.-]+)*\.(?:ya?ml|json|env|conf|cfg|ini|pem|key|crt|log|properties|xml|sql|sh|js|ts|py|java|cs|php|rb|go)\b)/g;
@@ -296,6 +296,15 @@ export function vendorMessageInForm(value: unknown, status: unknown): string | u
 }
 
 /**
+ * A text read only in part, without its last word: the word may be cut in two, and the start of a secret, an address or
+ * an id is not recognised as one. Everything after the last white space is dropped.
+ */
+export function withoutCutWord(text: string): string {
+  const match = /\s(?=\S*$)/.exec(text);
+  return match ? text.slice(0, match.index) : '';
+}
+
+/**
  * Read the vendor's message from an error answer with one of VENDOR_MESSAGE_STATUSES: at most MAX_VENDOR_ERROR_BYTES
  * of the body, the rest cancelled. Gives undefined for any other status (the body is then cancelled unread), and when
  * the body cannot be read or says nothing worth passing on.
@@ -326,7 +335,8 @@ export async function readVendorMessage(response: Response, redact: Redact): Pro
       bytes.set(chunk, offset);
       offset += chunk.byteLength;
     }
-    return vendorMessageFrom(new TextDecoder().decode(bytes), redact);
+    const text = new TextDecoder().decode(bytes);
+    return vendorMessageFrom(total >= MAX_VENDOR_ERROR_BYTES ? withoutCutWord(text) : text, redact);
   } catch {
     await reader.cancel().catch(() => undefined);
     return undefined;
