@@ -26,7 +26,7 @@ import { z } from 'zod/v4';
  *   of a row that are safe to log, and the answer's `items[].index` ties each outcome to its row.
  */
 
-/** The most rows one call may carry. Documented in docs/tools.md; a tool may lower it for its API, never raise it. */
+/** The most rows one call may carry. Documented in the README; a tool may lower it for its API, never raise it. */
 export const MAX_BATCH_ITEMS = 200;
 
 /** Rows sent at the same time when the API has no batch endpoint. Small, so no vendor's rate limit is hit by one call. */
@@ -62,7 +62,7 @@ export type BatchRowAnswer =
   | { status: 'failed' | 'unknown'; reason: string; httpStatus?: number };
 
 /**
- * Thrown by `sendOne` (or `sendAll`) when the row was not sent at all, for example because a lookup before the write
+ * Thrown by `sendOne` (or `sendAll`) when the row was not sent at all, such as when a lookup before the write
  * found that it cannot be made. The row is then `failed`, with this message as the reason. Any other error leaves the
  * row `unknown` unless its HTTP status says the system refused it.
  */

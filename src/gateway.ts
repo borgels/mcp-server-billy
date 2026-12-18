@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer';
 import { z } from 'zod/v4';
 import { UNTRUSTED_CONTENT_NOTE } from './billy/annotations.js';
 import { BillyClient, DEFAULT_BASE_URL, type BillyClientOptions } from './billy/client.js';
@@ -6,8 +7,22 @@ import {
   resolveInstancePolicy,
   runInCallScope,
   TOOL_PREFIX,
+  type CallFileLinks,
   type InstancePolicy,
 } from './billy/policy.js';
+import {
+  FILE_LINK_REFUSED,
+  fileLinkIdsInForm,
+  imagesOf,
+  isFileType,
+  safeFileName,
+  type FileLinkRequest,
+  type FileLinkResult,
+  type FileLinks,
+  type InlineImage,
+} from './attachments.js';
+import { plainContentType } from './billy/content-type.js';
+import type { OpenedUpstreamFile } from './billy/resources.js';
 import { ConfigError } from './config-env.js';
 import { vendorMessageInForm } from './vendor-message.js';
 import { failureMetadata, formatUnknownError, redactDeep, SecretRedactor, vendorRequestId, type FailureMetadata } from './errors.js';
@@ -73,6 +88,46 @@ export type {
 } from './tools/billy.js';
 
 export { MAX_BATCH_ITEMS } from './batch.js';
+export {
+  decodeFileInput,
+  FILE_LINK_ID,
+  FILE_LINKS_UNAVAILABLE,
+  FILE_TYPES,
+  fileLinkIdsInForm,
+  fileReference,
+  MAX_FILE_LINK_IDS,
+  MAX_INLINE_IMAGE_BYTES,
+  safeFileName,
+  sniffFileType,
+} from './attachments.js';
+export type {
+  DecodedFile as GatewayDecodedFile,
+  FileInput as GatewayFileInput,
+  FileLinkRequest,
+  FileLinkResult,
+  FileLinks,
+  FileReference as GatewayFileReference,
+  FileRules as GatewayFileRules,
+  FileType as GatewayFileType,
+} from './attachments.js';
+
+/**
+ * A tool that puts a file into Billy (src/attachments.ts). `field` is the input field that takes the file as
+ * standard base64, `nameField` and `typeField` (when present) the fields for its name and MIME type, all strings in
+ * the input schema. `maxBytes` is the largest file, decoded, and `types` the accepted types by short name (keys of
+ * FILE_TYPES: here `pdf`, `png`, `jpeg`). A host can fill the fields itself, for example with a file it copies from
+ * another system; the server checks the file again (decodeFileInput).
+ */
+export interface GatewayFileField {
+  readonly field: string;
+  readonly nameField?: string;
+  readonly typeField?: string;
+  readonly maxBytes: number;
+  readonly types: readonly string[];
+}
+
+/** An image in an answer (`shown`): base64 JPEG or PNG of at most MAX_INLINE_IMAGE_BYTES, passed on as it is. */
+export type GatewayImageContent = InlineImage;
 export type { BatchItemOutcome as GatewayBatchItemOutcome, BatchOutcome as GatewayBatchOutcome, BatchStatus as GatewayBatchStatus } from './batch.js';
 
 /**
@@ -114,6 +169,8 @@ export interface GatewayToolDefinition {
   outputSchema?: GatewayJsonObject;
   /** Present on a batch tool only (see GatewayBatch). */
   batch?: GatewayBatch;
+  /** Present on a tool that puts a file into Billy only (see GatewayFileField). */
+  file?: GatewayFileField;
 }
 
 /**
@@ -130,6 +187,12 @@ export type GatewayFailure = FailureMetadata;
 
 export interface GatewayToolResult {
   content: Array<{ type: 'text'; text: string }>;
+  /**
+   * A small image the answer shows (a JPEG or PNG attachment of at most MAX_INLINE_IMAGE_BYTES), in MCP content form,
+   * for the host to put after `content` in the answer it passes on. Absent on other answers and on errors. Image data
+   * is never redacted or changed: an image whose bytes hold a piece of the token is left out.
+   */
+  shown?: Array<{ type: 'text'; text: string } | GatewayImageContent>;
   structuredContent?: GatewayJsonValue;
   isError?: boolean;
   /** On an error result from the upstream API only: its HTTP status and request id (see GatewayFailure). */
@@ -162,6 +225,8 @@ export interface GatewayToolCatalogEntry {
   readonly outputSchema?: { readonly [key: string]: GatewayReadonlyJsonValue };
   /** Present on a batch tool only (see GatewayBatch). */
   readonly batch?: GatewayBatch;
+  /** Present on a tool that puts a file into Billy only (see GatewayFileField). */
+  readonly file?: GatewayFileField;
   readonly upstream: readonly GatewayUpstreamOperation[];
   /**
    * True when the tool can read more than its name says (anything in the
@@ -201,7 +266,28 @@ export interface BillyGatewayOptions extends Omit<BillyClientOptions, 'accessTok
    * serving several tenants should always pass it.
    */
   policy?: InstancePolicy;
+  /**
+   * Short-lived file links (src/attachments.ts). get_attachment_file calls it with the tool's gateway name, the
+   * attachment's id and the file's name, type and size, and answers with the host's https link and its expiry instead
+   * of the bytes. When the link is opened, the host streams the file with `openFile` and the same tool and ids.
+   * Without a hook such a tool is refused (FILE_LINKS_UNAVAILABLE).
+   */
+  fileLinks?: FileLinks;
 }
+
+/**
+ * An opened file, or the error result that stopped it. `body` streams the bytes from Billy's file storage as they
+ * arrive (nothing is buffered); it errors with a fixed text of ours when the storage stops sending or the bytes hold
+ * the access token. `fileName` is Billy's current name of the file, made safe for a download (no path, no control
+ * characters), and `contentType` is `type/subtype` only.
+ */
+export type GatewayOpenedFile =
+  | { ok: true; body: ReadableStream<Uint8Array>; fileName: string; contentType: string; sizeBytes?: number }
+  | { ok: false; result: GatewayToolResult };
+
+/** The ids of a file could not be passed to the host. Fixed texts: they never repeat the ids. */
+const FILE_LINK_IDS_REFUSED = 'The file cannot be linked: its ids are not short, plain values.';
+const FILE_LINK_KEY_REFUSED = 'The file cannot be linked: its details match the key of this instance.';
 
 /**
  * JSON Schema for a gateway tool, derived from the tool's zod schema.
@@ -233,6 +319,31 @@ function toGatewayDefinition(tool: ToolDefinition): GatewayToolDefinition {
     inputSchema: toGatewayJsonSchema(tool),
     ...(tool.outputSchema ? { outputSchema: structuredClone(tool.outputSchema) as GatewayJsonObject } : {}),
     ...(tool.batch ? { batch: gatewayBatch(tool) } : {}),
+    ...(tool.file ? { file: gatewayFile(tool) } : {}),
+  };
+}
+
+function gatewayFile(tool: ToolDefinition): GatewayFileField {
+  const file = tool.file as NonNullable<ToolDefinition['file']>;
+  if (!Number.isSafeInteger(file.maxBytes) || file.maxBytes < 1) {
+    throw new Error(`${tool.name}: file.maxBytes must be a positive whole number of bytes.`);
+  }
+  if (file.types.length === 0 || !file.types.every(isFileType)) {
+    throw new Error(`${tool.name}: file.types must name at least one type of FILE_TYPES.`);
+  }
+  // Every field the mark names is a string in the input schema.
+  const properties = (toGatewayJsonSchema(tool).properties ?? {}) as Record<string, { type?: unknown }>;
+  for (const field of [file.field, file.nameField, file.typeField]) {
+    if (field !== undefined && properties[field]?.type !== 'string') {
+      throw new Error(`${tool.name}: the file field ${field} must be a string in the input schema.`);
+    }
+  }
+  return {
+    field: file.field,
+    ...(file.nameField === undefined ? {} : { nameField: file.nameField }),
+    ...(file.typeField === undefined ? {} : { typeField: file.typeField }),
+    maxBytes: file.maxBytes,
+    types: [...file.types],
   };
 }
 
@@ -467,7 +578,7 @@ function addKeyMaterial(redactor: SecretRedactor, key: string | Uint8Array): voi
 }
 
 function buildGateway(options: BillyGatewayOptions, accessToken: string) {
-  const { policy: hostPolicy, ...clientOptions } = options;
+  const { policy: hostPolicy, fileLinks: hostLinks, ...clientOptions } = options;
   const baseUrl = typeof options.baseUrl === 'string' && options.baseUrl.trim() !== '' ? options.baseUrl.trim() : DEFAULT_BASE_URL;
   const policy =
     hostPolicy === undefined ? undefined : resolveInstancePolicy(hostPolicy, BILLY_TOOLS.map(tool => tool.name));
@@ -489,7 +600,40 @@ function buildGateway(options: BillyGatewayOptions, accessToken: string) {
   if (policy?.pseudonymKey !== undefined) addKeyMaterial(redactor, policy.pseudonymKey);
   // Every call in a scope of its own, with or without a host policy: a call made from inside another
   // instance's call (its audit sink or its fetch) never runs under that instance's policy, sink or redactor.
-  const underPolicy = <T>(work: () => T): T => runInCallScope(policy ? { policy, redactor } : { redactor }, work);
+  const underPolicy = <T>(work: () => T, fileLinks?: CallFileLinks): T =>
+    runInCallScope({ ...(policy ? { policy } : {}), redactor, ...(fileLinks ? { fileLinks } : {}) }, work);
+
+  /**
+   * The host's fileLinks for one call of `toolName`: the request gets the tool's gateway name, the ids are checked
+   * (1 to 8 short, plain values), the name made safe and the type plain, and a request that holds a piece of the token
+   * is never sent. The host's answer is reduced to its url and expiry; an error from the host becomes our fixed text.
+   */
+  const fileLinksFor = (toolName: unknown): CallFileLinks | undefined => {
+    const host = hostLinks;
+    if (typeof host !== 'function') return undefined;
+    const tool = typeof toolName === 'string' ? stripPrefix(toolName.trim()) : '';
+    return async file => {
+      const ids = fileLinkIdsInForm(file?.ids);
+      if (!ids) throw new Error(FILE_LINK_IDS_REFUSED);
+      const size = file.sizeBytes;
+      const request: FileLinkRequest = {
+        tool,
+        ids,
+        fileName: safeFileName(file.fileName),
+        contentType: plainContentType(file.contentType),
+        ...(typeof size === 'number' && Number.isSafeInteger(size) && size >= 0 ? { sizeBytes: size } : {}),
+      };
+      if (leaksSecret(request, redactor)) throw new Error(FILE_LINK_KEY_REFUSED);
+      let link: FileLinkResult;
+      try {
+        link = await host({ ...request, ids: { ...ids } });
+      } catch {
+        throw new Error(FILE_LINK_REFUSED);
+      }
+      if (!link || typeof link.url !== 'string' || typeof link.expiresAt !== 'string') throw new Error(FILE_LINK_REFUSED);
+      return { url: link.url, expiresAt: link.expiresAt };
+    };
+  };
 
   return {
     /**
@@ -514,10 +658,13 @@ function buildGateway(options: BillyGatewayOptions, accessToken: string) {
           // A second pass covers what the first one inserted (the depth placeholder). Then the sink check, as the very
           // last step: a result that holds a piece of the key anywhere, outer fields included, is withheld whole.
           result => {
+            // Images are set aside before redaction and put back unchanged afterwards (src/attachments.ts): their
+            // bytes are checked for the token on their own. Everything else is redacted and checked as before.
+            const { shown, ...textOnly } = result;
             // The data also goes into the text, built from this final, redacted copy, so the sink check covers it.
             const final = withDataInText(
               withFailureInForm(
-                JSON.parse(JSON.stringify(redactDeep(redactDeep(result, redactor), redactor))) as GatewayToolResult,
+                JSON.parse(JSON.stringify(redactDeep(redactDeep(textOnly, redactor), redactor))) as GatewayToolResult,
               ),
             );
             // An answer in a fixed form that no longer fits it after redaction (a value shared a piece with the key,
@@ -526,13 +673,70 @@ function buildGateway(options: BillyGatewayOptions, accessToken: string) {
               return withheldResult();
             }
             // A withheld batch never reads as if nothing happened: its rows may have been carried out.
-            if (!leaksSecret(final, redactor)) return final;
-            return isBatchTool(toolName) ? withheldBatchResult() : withheldResult();
+            if (leaksSecret(final, redactor)) return isBatchTool(toolName) ? withheldBatchResult() : withheldResult();
+            const images = final.isError ? [] : imagesWithoutKey(shown, redactor);
+            return images.length > 0 ? { ...final, shown: images } : final;
           },
         ),
-      );
+      fileLinksFor(toolName));
+    },
+    /**
+     * Open a file as a stream, for a link made through `fileLinks`: the tool and the ids the host got in its hook.
+     * Checked and audited as a call of that tool with the ids as its input: the tool must be enabled on the instance
+     * and the ids must pass its input schema. The attachment is read again, so the name is Billy's current one. An
+     * error result is redacted and in the same form as callTool's.
+     */
+    openFile(toolName: string, ids: Record<string, string>, context?: GatewayCallContext): Promise<GatewayOpenedFile> {
+      return underPolicy(() => openFileCall(toolName, ids, context));
     },
   };
+
+  /** An error result of openFile in final form: redacted, its metadata in form, and the sink check last. */
+  function refusedFile(result: GatewayToolResult): { ok: false; result: GatewayToolResult } {
+    const final = withFailureInForm(
+      JSON.parse(JSON.stringify(redactDeep(redactDeep(result, redactor), redactor))) as GatewayToolResult,
+    );
+    return { ok: false, result: leaksSecret(final, redactor) ? withheldResult() : final };
+  }
+
+  async function openFileCall(
+    toolName: string,
+    ids: Record<string, string>,
+    context: GatewayCallContext | undefined,
+  ): Promise<GatewayOpenedFile> {
+    try {
+      const name = typeof toolName === 'string' ? toolName.trim() : '';
+      const tool = name ? findTool(`${TOOL_PREFIX}${stripPrefix(name)}`) : undefined;
+      const opener = tool?.openFile;
+      if (!tool || !opener) {
+        await auditRejectedCall(tool ? tool.name : String(toolName), ids, 'unknown_tool', context);
+        return refusedFile(errorResult('openFile: the tool does not show files.'));
+      }
+      const checked = fileLinkIdsInForm(ids);
+      const parsed = checked ? tool.inputSchema.safeParse(checked) : undefined;
+      if (!parsed?.success) {
+        await auditRejectedCall(tool.name, ids, 'invalid_input', context);
+        return refusedFile(errorResult('Invalid input for openFile: the ids the tool gave to fileLinks are required.'));
+      }
+      const opened = (await executeTool(tool, client, parsed.data as Record<string, unknown>, context ?? undefined, (c, input) =>
+        opener(c, input as Record<string, string>),
+      )) as OpenedUpstreamFile;
+      // The name and type go to the person's browser as headers: one that holds a piece of the token is replaced by a
+      // fixed value built from nothing. The bytes are checked as they stream (the client's openDownload).
+      const fileName = safeFileName(opened.fileName);
+      const contentType = plainContentType(opened.contentType);
+      const size = opened.sizeBytes;
+      return {
+        ok: true,
+        body: opened.body,
+        fileName: leaksSecret(fileName, redactor) ? safeFileName('') : fileName,
+        contentType: leaksSecret(contentType, redactor) ? 'application/octet-stream' : contentType,
+        ...(typeof size === 'number' && Number.isSafeInteger(size) && size >= 0 ? { sizeBytes: size } : {}),
+      };
+    } catch (error) {
+      return refusedFile(errorResult(formatUnknownError(error, redactor), failureMetadata(error)));
+    }
+  }
 
   async function runCall(
     toolName: string,
@@ -556,16 +760,33 @@ function buildGateway(options: BillyGatewayOptions, accessToken: string) {
       }
 
       const data = await executeTool(tool, client, parsed.data as Record<string, unknown>, context ?? undefined);
+      const images = imagesOf(data);
       const batch = asBatchOutcome(tool, data);
       const summary = batch ? batchSummary(batch) : tool.summary;
       const text = tool.returnsUpstreamContent ? `${summary} ${UNTRUSTED_CONTENT_NOTE}` : summary;
       // A batch in which every row certainly failed is an error, with its outcome per row kept for the host's log.
       if (batch && batchChangedNothing(batch)) return { ...jsonResult(text, data), isError: true };
-      return jsonResult(text, data);
+      return images ? { ...jsonResult(text, data), shown: [...images] } : jsonResult(text, data);
     } catch (error) {
       return errorResult(formatUnknownError(error, redactor), failureMetadata(error));
     }
   }
+}
+
+/**
+ * The images of an answer that may leave: JPEG or PNG blocks in form, copied, and none whose bytes (or base64) hold a
+ * piece of the token in any of its forms. The token is printable ASCII, so it is looked for in the bytes as Latin-1.
+ */
+function imagesWithoutKey(shown: GatewayToolResult['shown'], redactor: SecretRedactor): GatewayImageContent[] {
+  if (!Array.isArray(shown)) return [];
+  const images: GatewayImageContent[] = [];
+  for (const block of shown) {
+    if (!block || block.type !== 'image' || typeof block.data !== 'string') continue;
+    if (block.mimeType !== 'image/jpeg' && block.mimeType !== 'image/png') continue;
+    if (redactor.matches(block.data) || redactor.matches(Buffer.from(block.data, 'base64').toString('latin1'))) continue;
+    images.push({ type: 'image', data: block.data, mimeType: block.mimeType });
+  }
+  return images;
 }
 
 /** The tool for a name, with or without the prefix. */

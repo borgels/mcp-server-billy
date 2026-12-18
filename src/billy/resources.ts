@@ -1,6 +1,20 @@
 import { nestedFailuresAsStatus } from '../errors.js';
 import { encodePathParam } from '../path-params.js';
+import {
+  decodeFileInput,
+  FILE_LINKS_UNAVAILABLE,
+  fileReference,
+  inlineImage,
+  MAX_INLINE_IMAGE_BYTES,
+  readStreamUpTo,
+  safeFileName,
+  withImages,
+  type FileType,
+  type InlineImage,
+} from '../attachments.js';
 import type { QueryValue, UploadContentType, UpstreamClient } from './client.js';
+import { plainContentType } from './content-type.js';
+import { currentFileLinks } from './policy.js';
 import { isCurrency, lastFour } from './values.js';
 
 /**
@@ -80,6 +94,8 @@ const NUMBER_FIELDS = new Set([
 ]);
 const BOOLEAN_FIELDS = new Set([
   'hasVat',
+  'isImage',
+  'isPdf',
   'isActive',
   'isArchived',
   'isBankAccount',
@@ -99,7 +115,7 @@ const BOOLEAN_FIELDS = new Set([
 ]);
 
 /** The number fields that are integers in the property tables (`integer`, not `float`), and the paging counts. */
-const INTEGER_FIELDS = new Set(['accountNo', 'fileSize', 'priority', 'paymentTermsDays', 'fiscalYearEndMonth', 'page', 'pageCount', 'pageSize', 'total']);
+const INTEGER_FIELDS = new Set(['accountNo', 'fileSize', 'imageWidth', 'imageHeight', 'priority', 'paymentTermsDays', 'fiscalYearEndMonth', 'page', 'pageCount', 'pageSize', 'total']);
 
 /** Whether `value` has the documented type of `field` (or is null). */
 function hasFieldType(field: string, value: unknown): boolean {
@@ -905,52 +921,252 @@ export async function approveBill(client: UpstreamClient, input: { billId: strin
   return shapeBill(firstChanged(body, 'bills', input.billId));
 }
 
-/** The file types a bill's file may have: by the first bytes of the file, never by the name given. */
-const FILE_TYPES: ReadonlyArray<{ type: UploadContentType; extensions: readonly string[]; magic: readonly number[] }> = [
-  { type: 'application/pdf', extensions: ['pdf'], magic: [0x25, 0x50, 0x44, 0x46, 0x2d] },
-  { type: 'image/png', extensions: ['png'], magic: [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] },
-  { type: 'image/jpeg', extensions: ['jpg', 'jpeg'], magic: [0xff, 0xd8, 0xff] },
-];
+// ---------------------------------------------------------------------------
+// Attachments: files on bills, invoices and daybook transactions, the inbox, and a file as a link
 
-/** Largest file a bill takes through this server, in bytes. */
+/** Largest file this server puts into Billy, in bytes. */
 export const MAX_FILE_BYTES = 10 * 1024 * 1024;
+/** The types Billy takes as an attachment through this server (src/attachments.ts names). */
+export const ATTACHMENT_TYPES: readonly FileType[] = ['pdf', 'png', 'jpeg'];
+/** The longest base64 text of a file within MAX_FILE_BYTES. */
+export const MAX_FILE_BASE64 = Math.ceil(MAX_FILE_BYTES / 3) * 4;
+/** The download name when Billy gives none that can be used: fixed, never built from a value. */
+export const FALLBACK_FILE_NAME = 'billy-attachment';
+
+/** The extensions of a file type in an upload's name; the first is added when the name has none of them. */
+const EXTENSIONS: Readonly<Record<string, readonly string[]>> = {
+  'application/pdf': ['pdf'],
+  'image/png': ['png'],
+  'image/jpeg': ['jpg', 'jpeg'],
+};
 
 /**
- * Attach a file (the supplier's invoice or a receipt: PDF, PNG or JPEG) to a
- * bill. The file is checked first (size, type by its first bytes, a name
- * ending that matches), then the bill is read and must not be voided. Then
- * the file is uploaded with POST /v2/files (the raw bytes, the name in
- * X-Filename) and attached with POST /v2/attachments
- * ({ ownerReference: "bill:<id>", fileId }), an attachment's owner and file
- * in the documentation. The file's download address is never returned: it
- * carries a token.
+ * The name sent in X-Filename: the checked name (decodeFileInput) with every character outside letters, digits,
+ * spaces and . _ ( ) - replaced by _, at most 100 characters, ending in an extension of the file's type (added when
+ * the name has another). A header carries no other characters, so nothing can be added to the request.
  */
-export async function attachBillFile(
+export function uploadFileName(name: string, contentType: UploadContentType): string {
+  const extensions = EXTENSIONS[contentType] ?? ['bin'];
+  const plain = Array.from(name)
+    .map(character => (/^[A-Za-z0-9 ._()-]$/.test(character) ? character : '_'))
+    .join('')
+    .trim();
+  const ending = plain.includes('.') ? (plain.split('.').pop() ?? '') : '';
+  const hasExtension = extensions.includes(ending.toLowerCase());
+  const extension = hasExtension ? ending : (extensions[0] as string);
+  const base = hasExtension ? plain.slice(0, plain.length - ending.length - 1) : plain.replace(/\.+$/, '');
+  const stem = base.slice(0, 100 - extension.length - 1).trim();
+  return stem === '' || stem === '.' || stem === '..' ? `attachment.${extension}` : `${stem}.${extension}`;
+}
+
+/** A file as the attach and inbox tools take it, checked (decodeFileInput) before anything is read or sent. */
+function checkedFile(input: { fileName: string; contentBase64: string; contentType?: string }): {
+  bytes: Uint8Array;
+  contentType: UploadContentType;
+  fileName: string;
+} {
+  const file = decodeFileInput(input, { maxBytes: MAX_FILE_BYTES, types: ATTACHMENT_TYPES });
+  if (!file.ok) throw new Error(`Refused: ${file.message} Nothing was sent.`);
+  const contentType = file.contentType as UploadContentType;
+  return { bytes: file.bytes, contentType, fileName: uploadFileName(file.fileName, contentType) };
+}
+
+/** What a file can be attached to: Billy's owner reference type, the API path and the answer's root key. */
+export type AttachmentOwner = 'bill' | 'invoice' | 'daybookTransaction';
+
+const OWNERS: Readonly<Record<AttachmentOwner, { plural: string; inputName: string }>> = {
+  bill: { plural: 'bills', inputName: 'billId' },
+  invoice: { plural: 'invoices', inputName: 'invoiceId' },
+  daybookTransaction: { plural: 'daybookTransactions', inputName: 'daybookTransactionId' },
+};
+
+/**
+ * Attach a file (PDF, PNG or JPEG, at most MAX_FILE_BYTES) to a bill, an invoice or a daybook transaction. The file
+ * is checked first (decodeFileInput: strict base64, the size, the type by its first bytes, a given type that names the
+ * same), then the record is read and must not be voided. Then the file is uploaded with POST /v2/files (the raw
+ * bytes, the name in X-Filename) and attached with POST /v2/attachments ({ ownerReference: "<type>:<id>", fileId }),
+ * an attachment's owner and file in the documentation. Nothing is deleted or replaced: a booked record keeps every
+ * file it has, and gets one more. The file's download address is never returned: it carries a token.
+ */
+export async function attachFile(
   client: UpstreamClient,
-  input: { billId: string; fileName: string; contentBase64: string },
+  owner: AttachmentOwner,
+  id: string,
+  input: { fileName: string; contentBase64: string; contentType?: string },
 ): Promise<Json> {
-  const bytes = Buffer.from(input.contentBase64, 'base64');
-  if (bytes.length === 0 || bytes.length > MAX_FILE_BYTES) {
-    throw new Error(`Refused: the file must be between 1 byte and ${MAX_FILE_BYTES} bytes. Nothing was sent.`);
+  const file = checkedFile(input);
+  const { plural, inputName } = OWNERS[owner];
+  const record = single(await get(client, idPath(plural, id, inputName)), owner, id);
+  if (record.state === 'voided' || record.isVoided === true) {
+    throw new Error('Refused: the record is voided. Nothing was sent.');
   }
-  const kind = FILE_TYPES.find(entry => entry.magic.every((byte, index) => bytes[index] === byte));
-  if (!kind) throw new Error('Refused: the file is not a PDF, PNG or JPEG. Nothing was sent.');
-  const extension = input.fileName.toLowerCase().split('.').pop() ?? '';
-  if (!kind.extensions.includes(extension)) {
-    throw new Error("Refused: the file name's ending does not match the file's type (pdf, png, jpg). Nothing was sent.");
-  }
-  const bill = single(await get(client, idPath('bills', input.billId, 'billId')), 'bill', input.billId);
-  if (bill.state === 'voided') throw new Error('Refused: the bill is voided. Nothing was sent.');
-  const uploaded = firstChanged(
-    nestedFailuresAsStatus(await client.upload('/files', new Uint8Array(bytes), kind.type, input.fileName)),
-    'files',
-  );
-  const attachment = { ownerReference: `bill:${input.billId}`, fileId: uploaded.id };
+  const uploaded = firstChanged(nestedFailuresAsStatus(await client.upload('/files', file.bytes, file.contentType, file.fileName)), 'files');
+  const attachment = { ownerReference: `${owner}:${id}`, fileId: uploaded.id };
   const created = firstChanged(nestedFailuresAsStatus(await client.post('/attachments', { attachment })), 'attachments');
   return {
     attachment: pick(created, ['id', 'fileId', 'ownerReference']),
     // Not the file name: it was chosen by the caller and may say anything.
     file: pick(uploaded, ['id', 'fileSize', 'fileType']),
+  };
+}
+
+/**
+ * Put a file in the inbox: an attachment with no owner, waiting to become a bill, an invoice or a daybook
+ * transaction ("unhandled" in Billy's API). One POST /v2/files with `x-create-attachment: true` (and
+ * `x-should-scan: true` unless `scan` is false, so Billy reads the amounts and the supplier from it), which answers
+ * with the file and the attachment it made. Checked as attachFile checks a file.
+ */
+export async function uploadInboxFile(
+  client: UpstreamClient,
+  input: { fileName: string; contentBase64: string; contentType?: string; scan?: boolean },
+): Promise<Json> {
+  const file = checkedFile(input);
+  const body = nestedFailuresAsStatus(
+    await client.upload('/files', file.bytes, file.contentType, file.fileName, { createAttachment: true, scan: input.scan !== false }),
+  );
+  const uploaded = firstChanged(body, 'files');
+  const attachment = firstChanged(body, 'attachments');
+  if (attachment.fileId !== uploaded.id) throw new UnexpectedAnswerError();
+  return {
+    attachment: pick(attachment, ['id', 'fileId']),
+    file: pick(uploaded, ['id', 'fileSize', 'fileType']),
+  };
+}
+
+const ATTACHMENT_FIELDS = ['id', 'ownerReference', 'fileId', 'createdTime', 'priority'] as const;
+/** A file's fields that are passed on: never `downloadUrl`, which carries a token. */
+const FILE_FIELDS = ['id', 'fileName', 'fileSize', 'fileType', 'isImage', 'isPdf', 'createdTime'] as const;
+
+export const ATTACHMENT_SORT = ['priority', 'amount', 'documentDate', 'createdTime', 'supplier'] as const;
+
+/**
+ * The attachments of a bill, an invoice or a daybook transaction, or the inbox (`unhandled`), with each file's name,
+ * type and size (GET /v2/attachments with `include=attachment.file`, the files sideloaded). Billy ignores a filter it
+ * does not know, so only the documented ones are sent: ownerReference, unhandled, q and the sort. A file's download
+ * address is never passed on: get_attachment_file gives a link instead.
+ */
+export async function listAttachments(
+  client: UpstreamClient,
+  input: {
+    billId?: string;
+    invoiceId?: string;
+    daybookTransactionId?: string;
+    unhandled?: boolean;
+    q?: string;
+    page?: number;
+    pageSize?: number;
+    sortProperty?: string;
+    sortDirection?: 'ASC' | 'DESC';
+  },
+): Promise<Json> {
+  const owner: [AttachmentOwner, string | undefined][] = [
+    ['bill', input.billId],
+    ['invoice', input.invoiceId],
+    ['daybookTransaction', input.daybookTransactionId],
+  ];
+  const given = owner.filter(([, id]) => id !== undefined);
+  if (given.length > 1) throw new Error('Refused: give at most one of billId, invoiceId and daybookTransactionId. Nothing was sent.');
+  if (given.length === 1 && input.unhandled === true) {
+    throw new Error('Refused: the inbox holds attachments with no owner; give an owner or unhandled, not both. Nothing was sent.');
+  }
+  const [kind, id] = given[0] ?? [];
+  const query = listQuery(input as unknown as Json, ['unhandled', 'q']);
+  if (kind !== undefined && id !== undefined) query.ownerReference = `${kind}:${id}`;
+  query.include = 'attachment.file';
+  const body = await get(client, '/attachments', query);
+  const files = new Map<string, Json>();
+  const sideloaded = asRecord(body)?.files;
+  if (Array.isArray(sideloaded)) {
+    for (const entry of sideloaded) {
+      const file = asRecord(entry);
+      if (hasId(file)) files.set(file.id as string, file);
+    }
+  }
+  return {
+    attachments: list(body, 'attachments').map(attachment => {
+      const file = typeof attachment.fileId === 'string' ? files.get(attachment.fileId) : undefined;
+      return { ...pick(attachment, ATTACHMENT_FIELDS), ...(file ? { file: pick(file, FILE_FIELDS) } : {}) };
+    }),
+    paging: paging(body) ?? null,
+  };
+}
+
+/** An attachment's file, as this server reads it to give a link or open it: its name, type, size and address. */
+interface AttachmentFile {
+  fileName: string;
+  contentType: string;
+  sizeBytes?: number;
+  /** Billy's download address: used to open the file, never passed on or written anywhere. */
+  downloadUrl: string;
+}
+
+/**
+ * The file of an attachment: GET /v2/attachments/:id for its file id, then GET /v2/files/:id for the name, type,
+ * size and download address. The type is `type/subtype` only (plainContentType); Billy's own flags fill in a PDF.
+ */
+async function attachmentFile(client: UpstreamClient, attachmentId: string): Promise<AttachmentFile> {
+  const attachment = single(await get(client, idPath('attachments', attachmentId, 'attachmentId')), 'attachment', attachmentId);
+  if (typeof attachment.fileId !== 'string' || attachment.fileId === '') throw new UnexpectedAnswerError();
+  const file = single(await get(client, idPath('files', attachment.fileId, 'fileId')), 'file', attachment.fileId);
+  if (typeof file.downloadUrl !== 'string' || file.downloadUrl === '') throw new UnexpectedAnswerError();
+  let contentType = plainContentType(file.fileType);
+  if (contentType === 'application/octet-stream' && file.isPdf === true) contentType = 'application/pdf';
+  const size = file.fileSize;
+  return {
+    fileName: safeFileName(file.fileName, FALLBACK_FILE_NAME),
+    contentType,
+    ...(typeof size === 'number' && Number.isSafeInteger(size) && size >= 0 ? { sizeBytes: size } : {}),
+    downloadUrl: file.downloadUrl,
+  };
+}
+
+/** A small JPEG or PNG to show next to the link, or none. A failure here never fails the answer: the link is enough. */
+async function smallImage(client: UpstreamClient, file: AttachmentFile): Promise<InlineImage | undefined> {
+  if (file.contentType !== 'image/jpeg' && file.contentType !== 'image/png') return undefined;
+  if (file.sizeBytes === undefined || file.sizeBytes > MAX_INLINE_IMAGE_BYTES) return undefined;
+  try {
+    const stream = await client.openDownload(file.downloadUrl);
+    const bytes = await readStreamUpTo(stream.body, MAX_INLINE_IMAGE_BYTES);
+    return bytes ? inlineImage(bytes) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * get_attachment_file: the attachment's file as a short-lived link from the host, with its name, type and size, and
+ * a small image shown when it is one. Refused before anything is sent when the host gives no file links (and on the
+ * MCP server, which has none). Never the bytes, never Billy's download address.
+ */
+export async function getAttachmentFile(client: UpstreamClient, input: { attachmentId: string }): Promise<unknown> {
+  const links = currentFileLinks();
+  if (!links) throw new Error(FILE_LINKS_UNAVAILABLE);
+  const file = await attachmentFile(client, input.attachmentId);
+  const metadata = { fileName: file.fileName, contentType: file.contentType, ...(file.sizeBytes === undefined ? {} : { sizeBytes: file.sizeBytes }) };
+  const link = await links({ ids: { attachmentId: input.attachmentId }, ...metadata });
+  const reference = fileReference(metadata, link);
+  const image = await smallImage(client, file);
+  return withImages({ attachmentId: input.attachmentId, ...reference }, image ? [image] : []);
+}
+
+/** A file opened for the gateway's openFile: the body as it arrives, and the name, type and size to give it. */
+export interface OpenedUpstreamFile {
+  body: ReadableStream<Uint8Array>;
+  fileName: string;
+  contentType: string;
+  sizeBytes?: number;
+}
+
+/** Open the attachment's file as a stream. The attachment and file are read again, so the name is Billy's current one. */
+export async function openAttachmentFile(client: UpstreamClient, input: { attachmentId: string }): Promise<OpenedUpstreamFile> {
+  const file = await attachmentFile(client, input.attachmentId);
+  const stream = await client.openDownload(file.downloadUrl);
+  const sizeBytes = file.sizeBytes ?? stream.sizeBytes;
+  return {
+    body: stream.body,
+    fileName: file.fileName,
+    contentType: file.contentType === 'application/octet-stream' ? plainContentType(stream.contentType) : file.contentType,
+    ...(sizeBytes === undefined ? {} : { sizeBytes }),
   };
 }
 

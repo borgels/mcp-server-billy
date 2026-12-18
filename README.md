@@ -51,6 +51,7 @@ Uses `billy_overdue_by_customer`.
 | Contacts and products | Read; create and update, also many at once |
 | Invoices | Read; draft, change a draft, approve, e-mail, credit with a draft credit note, delete a draft that was never approved or sent |
 | Bills | Read; draft, attach the supplier's invoice, approve, delete a draft |
+| Attachments | Attach a file to a bill, an invoice or a daybook transaction; put a file in the inbox; list the files of a record or the inbox; open a file through a short-lived link |
 | Overviews | Who owes us money, unpaid and overdue invoices now, bills falling due this week |
 | Payments | Register that an invoice or bill was paid (moves no money), also many at once |
 | Books | Chart of accounts, postings, daybooks and VAT rates (read); a draft daybook transaction |
