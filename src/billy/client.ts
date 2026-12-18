@@ -1,5 +1,6 @@
 import { ConfigError, readEnvBoolean, readEnvInteger, readEnvString, type Env } from '../config-env.js';
 import { BillyHttpError, describeUrl, parseRetryAfterMs, requestIdFrom, SecretRedactor, UpstreamRedirectError } from '../errors.js';
+import { carriesVendorMessage, MAX_VENDOR_ERROR_BYTES, vendorMessageFrom } from '../vendor-message.js';
 import { USER_AGENT } from '../version.js';
 
 export interface BillyClientOptions {
@@ -316,13 +317,16 @@ export class BillyClient implements UpstreamClient {
       }
 
       if (!response.ok) {
-        // The body is the vendor's text: it is never read into an error, a result or an audit record.
-        await discardBody(response);
+        // The body is the vendor's text: it is never read into an error's message, a result or an audit record. Only a
+        // refusal that proves nothing was done (400, 422) keeps Billy's message, cleaned, for the caller alone
+        // (src/vendor-message.ts); any other body is cancelled unread.
+        const vendorMessage = await readBillyVendorMessage(response, text => this.redactor.redact(text));
         throw new BillyHttpError({
           status: response.status,
           url: describeUrl(url),
           retryAfter: response.headers.get('retry-after') ?? undefined,
           requestId: requestIdFrom(response.headers),
+          ...(vendorMessage === undefined ? {} : { vendorMessage }),
         });
       }
 
@@ -537,6 +541,83 @@ async function readUpTo(response: Response, limit: number): Promise<{ bytes: Uin
     offset += chunk.byteLength;
   }
   return { bytes, exceeded };
+}
+
+/** At most this many of Billy's field messages are read from validationErrors. */
+const MAX_BILLY_FIELD_MESSAGES = 5;
+
+/** Keys in Billy's validationErrors that only group the fields of a record, and are no part of a field's name. */
+const BILLY_GROUP_KEYS: ReadonlySet<string> = new Set(['attributes', 'records']);
+
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+
+/** The field messages under Billy's validationErrors: a field message as text, or an object with its errorMessage. */
+function billyFieldMessages(value: unknown, path: readonly string[], out: Array<{ field?: string; message: string }>, depth = 0): void {
+  if (depth > 6 || out.length >= MAX_BILLY_FIELD_MESSAGES) return;
+  const field = path.length > 0 ? path.join('.') : undefined;
+  if (typeof value === 'string') {
+    if (value.trim() !== '') out.push({ ...(field === undefined ? {} : { field }), message: value });
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value.slice(0, MAX_BILLY_FIELD_MESSAGES)) billyFieldMessages(item, path, out, depth + 1);
+    return;
+  }
+  if (!isPlainRecord(value)) return;
+  if (typeof value.errorMessage === 'string') {
+    if (value.errorMessage.trim() !== '') out.push({ ...(field === undefined ? {} : { field }), message: value.errorMessage });
+    return;
+  }
+  for (const [key, entry] of Object.entries(value).slice(0, 20)) {
+    if (key === 'errorCode') continue;
+    billyFieldMessages(entry, BILLY_GROUP_KEYS.has(key) ? path : [...path, key], out, depth + 1);
+  }
+}
+
+/**
+ * Billy's error answer ({ errorCode, errorMessage, validationErrors }) in the common form the shared reader knows
+ * ({ message, errors: [{ field, message }] }). validationErrors names the fields by record and attribute, as
+ * { invoice: { attributes: { entryDate: { errorCode, errorMessage } } } } or { fileName: "message" }; the field is
+ * named by its path without the grouping keys (invoice.entryDate). errorCode is never kept. Any other answer is
+ * passed on as it is.
+ */
+export function billyErrorForm(body: unknown): unknown {
+  if (!isPlainRecord(body)) return body;
+  const message = typeof body.errorMessage === 'string' && body.errorMessage.trim() !== '' ? body.errorMessage : undefined;
+  const errors: Array<{ field?: string; message: string }> = [];
+  if (body.validationErrors !== undefined) billyFieldMessages(body.validationErrors, [], errors);
+  if (message === undefined && errors.length === 0) return body;
+  return { ...(message === undefined ? {} : { message }), ...(errors.length === 0 ? {} : { errors }) };
+}
+
+/**
+ * Read Billy's message from an error answer with one of the statuses that carry one (400, 422): at most
+ * MAX_VENDOR_ERROR_BYTES of the body, the rest cancelled, in Billy's own form (billyErrorForm), cleaned and cut short
+ * by the shared reader (vendorMessageFrom). Any other body is cancelled unread. Never throws: a body that cannot be
+ * read gives undefined, so a refusal is never retried because of it.
+ */
+async function readBillyVendorMessage(response: Response, redact: (text: string) => string): Promise<string | undefined> {
+  if (!carriesVendorMessage(response.status) || !response.body) {
+    await discardBody(response);
+    return undefined;
+  }
+  try {
+    const { bytes } = await readUpTo(response, MAX_VENDOR_ERROR_BYTES);
+    const text = new TextDecoder().decode(bytes).trim();
+    if (!text.startsWith('{') && !text.startsWith('[')) return vendorMessageFrom(text, redact);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text) as unknown;
+    } catch {
+      // Cut short or not JSON after all: a fragment of a structure is no message.
+      return undefined;
+    }
+    return vendorMessageFrom(billyErrorForm(parsed), redact);
+  } catch {
+    await discardBody(response);
+    return undefined;
+  }
 }
 
 async function discardBody(response: Response): Promise<void> {

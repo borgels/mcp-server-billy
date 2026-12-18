@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.8.0
+
+- Billy's message on a refusal (`src/vendor-message.ts`, shared with every
+  server): for HTTP 400 and 422 only, the answers that prove the call was
+  refused and nothing was done, the client reads at most 16 KB of the answer
+  and keeps Billy's message and field names (`field: message`). Billy's own
+  form (`errorMessage`, and `validationErrors` by record and attribute) is
+  read into the common form first, so a field is named as
+  `invoice.entryDate`; `errorCode` is never kept. The message is cleaned of
+  the access token (whole and in pieces), credentials, addresses, e-mail
+  addresses, long ids, personal numbers, stack traces and control
+  characters, and cut to 300 characters after it is cleaned.
+- A gateway error result carries it as `failure.vendorMessage`, so the
+  caller can put the call right. It is never in the error text, an audit
+  record or a log line, and never read for any other status. A refusal is
+  still never retried.
+- New `test/vendor-message.test.ts`; `test/gateway-failure.test.ts` covers
+  Billy's validation errors, a message that is cleaned, other statuses and the
+  audit.
+
 ## 0.7.0
 
 Overviews in a fixed answer form (MCP `outputSchema`), in the same form as the

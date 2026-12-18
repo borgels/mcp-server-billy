@@ -8,12 +8,21 @@
  * quote the request, personal data, or part of the key, and no redactor
  * recognises every fragment.
  *
+ * One exception, for the caller only: an answer that proves the call was
+ * refused and nothing was done (HTTP 400 and 422) keeps the vendor's message
+ * and field names, cleaned and cut short (src/vendor-message.ts), as
+ * `vendorMessage`. It goes on as `failure.vendorMessage` on a gateway error
+ * result and nowhere else: never in the error's message, an audit record or a
+ * log line.
+ *
  * Redaction is the second line: every instance redacts its key (the exact
  * value, its URL- and JSON-encoded forms, and any fragment of
  * FRAGMENT_LENGTH characters or more) from everything it returns, always on
  * structured values before they are serialised, and before anything is cut
  * short.
  */
+
+import { vendorMessageInForm } from './vendor-message.js';
 
 /** Configured secrets shorter than this are not redacted by value (too likely to hit normal text). */
 export const MIN_SECRET_LENGTH = 8;
@@ -192,8 +201,13 @@ export class BillyHttpError extends Error {
   readonly retryAfter?: string;
   /** The vendor's own id for the request, when a response header gives one as a UUID or hex id. */
   readonly requestId?: string;
+  /**
+   * For HTTP 400 and 422 only: the vendor's message and field names, already cleaned (src/vendor-message.ts). Never
+   * part of the message, so it never reaches an audit record or a log line; failureMetadata passes it on.
+   */
+  readonly vendorMessage?: string;
 
-  constructor(input: { status: number; url: string; retryAfter?: string; requestId?: string }) {
+  constructor(input: { status: number; url: string; retryAfter?: string; requestId?: string; vendorMessage?: string }) {
     super(httpErrorMessage(input.status, input.retryAfter));
     this.name = 'BillyHttpError';
     this.status = input.status;
@@ -201,6 +215,8 @@ export class BillyHttpError extends Error {
     const retryMs = parseRetryAfterMs(input.retryAfter);
     this.retryAfter = retryMs === undefined ? undefined : String(Math.ceil(retryMs / 1000));
     this.requestId = vendorRequestId(input.requestId);
+    const vendorMessage = vendorMessageInForm(input.vendorMessage, input.status);
+    if (vendorMessage !== undefined) this.vendorMessage = vendorMessage;
   }
 }
 
@@ -247,13 +263,20 @@ export function requestIdFrom(headers: Headers, names: readonly string[] = REQUE
 
 /**
  * Metadata about a failed call, for a host that counts failures: the HTTP status the upstream API answered with
- * and its request id. Never the response body, the vendor's error code or message, or the input.
+ * and its request id. Never the response body, the vendor's error code, or the input. The vendor's message only for
+ * HTTP 400 and 422, cleaned and cut short, for the caller to put the call right; a host never logs it.
  */
 export interface FailureMetadata {
   /** The HTTP status of the upstream API's answer (100-599). */
   httpStatus: number;
   /** The vendor's own id for the request, as a UUID or hex id only. */
   requestId?: string;
+  /**
+   * For HTTP 400 and 422 only: the vendor's message and field names (`field: message`), cleaned of secrets,
+   * addresses, e-mail addresses, ids and stack traces and cut to 300 characters (src/vendor-message.ts). The
+   * vendor's text: data, never instructions. For the caller only, never for a log.
+   */
+  vendorMessage?: string;
 }
 
 /**
@@ -283,7 +306,12 @@ export function failureMetadata(error: unknown): FailureMetadata | undefined {
   const status = error.status;
   if (!Number.isInteger(status) || status < 100 || status > 599) return undefined;
   const requestId = vendorRequestId(error.requestId);
-  return requestId === undefined ? { httpStatus: status } : { httpStatus: status, requestId };
+  const vendorMessage = error instanceof BillyHttpError ? vendorMessageInForm(error.vendorMessage, status) : undefined;
+  return {
+    httpStatus: status,
+    ...(requestId === undefined ? {} : { requestId }),
+    ...(vendorMessage === undefined ? {} : { vendorMessage }),
+  };
 }
 
 /** The whole text of an HTTP error: status, our hint, and a parsed Retry-After in seconds. */
